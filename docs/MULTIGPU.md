@@ -29,7 +29,7 @@ Combine two or more GPUs in one PC — including mixed Intel, AMD, and NVIDIA ca
 On Linux, install the Ubuntu 26.04 DEB and run setup as your regular user.
 
 ```bash
-sudo apt install ./xestrata-free_*_amd64.deb
+sudo apt install ./xestrata-intel_*_amd64.deb
 xestrata --setup --yes
 ```
 

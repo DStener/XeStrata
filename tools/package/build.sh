@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: LGPL-3.0-or-later
 # tools/package/build.sh - the deb and rpm packages, each time in a clean rootless Podman container (docs/BUILD.md).
 #
-#   tools/package/build.sh ubuntu26.04 free|cuda13.1|cuda12.4 [COMMIT]
+#   tools/package/build.sh ubuntu26.04 intel|free|cuda13.1|cuda12.4 [COMMIT]
 #   tools/package/build.sh fedora44    free|cuda13.4          [COMMIT]
 #   tools/package/build.sh fedora45    free|cuda13.5          [COMMIT]
 #   tools/package/build.sh windows     cuda12.4               [COMMIT]
@@ -40,7 +40,7 @@
 set -eu
 
 usage() {
-  echo "usage: $0 ubuntu26.04 free|cuda13.1|cuda12.4 [COMMIT]" >&2
+  echo "usage: $0 ubuntu26.04 intel|free|cuda13.1|cuda12.4 [COMMIT]" >&2
   echo "       $0 fedora44 free|cuda13.4 [COMMIT]" >&2
   echo "       $0 fedora45 free|cuda13.5 [COMMIT]" >&2
   echo "       $0 windows cuda12.4 [COMMIT]" >&2
@@ -53,7 +53,7 @@ distro=$1
 variant=$2
 commit=${3:-HEAD}
 case "$distro/$variant" in
-  ubuntu26.04/free | ubuntu26.04/cuda13.1 | ubuntu26.04/cuda12.4) ;;
+  ubuntu26.04/intel | ubuntu26.04/free | ubuntu26.04/cuda13.1 | ubuntu26.04/cuda12.4) ;;
   fedora44/free | fedora44/cuda13.4) ;;
   fedora45/free | fedora45/cuda13.5) ;;
   ubuntu26.04/gui | fedora44/gui | fedora45/gui) ;;

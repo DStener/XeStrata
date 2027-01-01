@@ -14,6 +14,14 @@ case "$variant" in
   cuda*) license=contrib llvm=$src/.tools/intel-llvm-contrib ;;
 esac
 cuda_ver=${variant#cuda}
+hip_archs=rocblas
+llvm_variant=$variant
+if [ "$variant" = intel ]; then
+  hip_archs=
+  # Reuse the free build's compiler. Only the Level Zero adapters are shipped.
+  llvm_variant=free
+  cuda_ver=free
+fi
 pkgname=xestrata-$variant
 [ "$license" = free ] || pkgname=xestrata-contrib-$variant
 # the NVIDIA architectures SYCL names (intel/llvm's nvidia_gpu_sm_*): what each CUDA version builds, from Pascal on
@@ -138,13 +146,13 @@ fi
 
 # intel/llvm, with its CUDA target for the contrib packages (or the one an earlier build on this PC kept: reuse.sh)
 key=$(llvm_key "$license" "$cuda_ver")
-llvm_restore "$distro-$variant" "$llvm" "$key"
+llvm_restore "$distro-$llvm_variant" "$llvm" "$key"
 if [ "$license" = contrib ]; then
   python3 "$src/tools/intel_llvm_build.py" --contrib --yes ${XESTRATA_JOBS:+--jobs "$XESTRATA_JOBS"}
 else
   python3 "$src/tools/intel_llvm_build.py" --yes ${XESTRATA_JOBS:+--jobs "$XESTRATA_JOBS"}
 fi
-llvm_keep "$distro-$variant" "$llvm" "$key"
+llvm_keep "$distro-$llvm_variant" "$llvm" "$key"
 lap intel-llvm
 
 # the engine
@@ -153,7 +161,7 @@ set -- -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr \
   -DCMAKE_CXX_COMPILER="$llvm/install/bin/clang++" -DCMAKE_C_COMPILER="$llvm/install/bin/clang" \
   -DSTRATA_LICENSE="$license" -DSTRATA_ENABLE_XE=ON -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF \
   -DSTRATA_PORTABLE=ON -DSTRATA_PACKAGE=ON -DSTRATA_PACKAGE_NAME="$pkgname" \
-  -DSTRATA_HIP_ARCHS=rocblas
+  -DSTRATA_HIP_ARCHS="$hip_archs"
 # the device links' outputs, kept across variants of the same distribution (keyed per target family and toolchain)
 # shellcheck disable=SC2154   # reuse: reuse.sh's
 if [ "$reuse" = 1 ]; then
@@ -165,9 +173,9 @@ if [ "$license" = contrib ]; then
     -DSTRATA_CUDA_PATH="$cuda_path" -DSTRATA_CUDA_PTX= ${cudnn_root:+-DSTRATA_CUDNN_ROOT=$cudnn_root}
 fi
 cmake -G Ninja -S "$src" -B /build/engine "$@"
-targets="strata strata-device strata-image strata-vision strata-image-qi-train strata-image-mf-train strata-image-mf-pre strata-image-moss-train strata-image-anima-train strata-image-p-h3-image-train onemath_backend_libs"   # upstream's CMake target names; oneMath's
-# backends: rocBLAS (AMD GPUs) in every package; strata-vision: the picture reader (the engine's own vision
-# encoder, on the GPU or the CPU)
+targets="strata strata-device strata-image strata-vision strata-image-qi-train strata-image-mf-train strata-image-mf-pre strata-image-moss-train strata-image-anima-train strata-image-p-h3-image-train"   # upstream's CMake target names; oneMath's
+# backends: rocBLAS (AMD GPUs) where enabled; strata-vision: the engine's picture reader.
+[ -z "$hip_archs" ] || targets="$targets onemath_backend_libs"
 # shellcheck disable=SC2086
 cmake --build /build/engine --target $targets -j "$jobs"
 lap engine
@@ -190,8 +198,12 @@ pkg_of() {
     fedora*) rpm -qf --qf '%{NAME}' "$f" ;;
   esac
 }
-rocm="$(pkg_of libamdhip64.so), $(pkg_of librocblas.so), $(pkg_of libhipblaslt.so)"
-if [ "$license" = free ]; then
+if [ -n "$hip_archs" ]; then
+  rocm="$(pkg_of libamdhip64.so), $(pkg_of librocblas.so), $(pkg_of libhipblaslt.so)"
+fi
+if [ "$variant" = intel ]; then
+  recommends="$recommends, $level_zero, $opencl"
+elif [ "$license" = free ]; then
   recommends="$recommends, $level_zero, $opencl, $rocm"
 else
   suggests="$suggests, $level_zero, $opencl${cublas:+, $cublas}, $rocm"
@@ -200,7 +212,8 @@ fi
 # and in the contrib packages cuBLAS and pip's names of NVIDIA's libraries setup
 # names for the data folder (nvidia_pip: cuDNN and the CUDA runtime, the image engine's attention; Fedora's cuBLAS)
 json_list() { printf '["%s"]' "$(echo "$1" | sed 's/, */", "/g')"; }
-runtime="{\"intel\": $(json_list "$level_zero"), \"onednn\": $(json_list "$opencl"), \"amd\": $(json_list "$rocm")"
+runtime="{\"intel\": $(json_list "$level_zero"), \"onednn\": $(json_list "$opencl")"
+[ -z "$hip_archs" ] || runtime="$runtime, \"amd\": $(json_list "$rocm")"
 if [ "$license" = contrib ]; then
   [ -n "$cublas" ] && runtime="$runtime, \"cublas\": $(json_list "$cublas")"
   runtime="$runtime, \"nvidia_pip\": $(json_list "$nvidia_pip")"

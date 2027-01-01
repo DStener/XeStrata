@@ -27,7 +27,7 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 Ubuntu 26.04 用の DEB をインストールし、通常のユーザーでセットアップを実行します。
 
 ```bash
-sudo apt install ./xestrata-free_*_amd64.deb
+sudo apt install ./xestrata-intel_*_amd64.deb
 xestrata --setup --yes
 ```
 
