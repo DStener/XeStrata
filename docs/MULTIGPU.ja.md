@@ -22,6 +22,36 @@ SPDX-License-Identifier: LGPL-3.0-or-later
 | **弾性待機プール・レプリカ** | `--orchestration auto\|throughput` / `"replicas": N` | 1 枚に収まるモデルで同時要求が重なった時だけ待機 GPU へ自動並列拡張する |
 | **Split Serving** | 設定 JSON `"split_serve": true` | 1 枚目で prefill、別 GPU で decode を担当し、長文読み込み中でも応答を止めない |
 
+## Arc Pro B50 2 枚のセットアップ
+
+Ubuntu 26.04 用の DEB をインストールし、通常のユーザーでセットアップを実行します。
+
+```bash
+sudo apt install ./xestrata-free_*_amd64.deb
+xestrata --setup --yes
+```
+
+16 GiB の Arc Pro B50 2 枚、OS が認識する物理 RAM が 36 GiB 以上、論理 CPU が 8 以上の場合に、
+Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS を選択します。モデルとセットアップ用に NVMe 上で
+85 GB 以上の空きを確保し、必要に応じて `--data-dir` で保存先を指定してください。
+初回は検証済みの重みを取得して設定を保存し、ポート 8095 で API を起動します。
+次回からは `xestrata` で起動します。
+
+このプロファイルは 26/22 の層分割、512K のコンテキスト、YaRN ×2、I6R、PLE の直接読み込み、
+分散 DFlash2、XVE 用の出力重みを使います。同時リクエスト数は 1 です。
+GPU やチューニングの設定を明示すると通常のセットアップになります。
+
+## 実験的な 2 段 DFlash2
+
+ネイティブ Qwen3.8 GGUF の 2 段構成では、`XESTRATA_SPLIT_DFLASH2=1` と
+`--serve --draft dflash2 --draft-model PACK --spec 8 --pipeline-windows 0` で分散 DFlash2 を有効にできます。
+各 GPU の活性値は固定メモリを通して FP32 のまま結合し、候補はメインモデルで検証します。
+ログで `DFlash2 FP32 split taps` を確認してください。バッチ、Loop、MTP へのフォールバック、
+会話の退避と MTP 状態の保存には対応しません。
+
+Intel G21 では `XESTRATA_XVE_Q5_HEAD=1` で出力行列に SIMD16 用の配置を使用できます。
+元の GGUF は変更されず、最終 GPU の VRAM を約 426 MiB 追加で使用します。
+
 ## 層の分割と補助キャッシュ
 
 ```bash

@@ -1872,13 +1872,28 @@ sycl::event launch_native_gu_fused_impl(sycl::queue& q, size_t cap_groups, const
         });
     });
 }
+// G21 with 128 execution units: share the device query between XVE and XMX paths.
+bool bmg_128(const sycl::device& d) {
+    static core::PerDevice<bool> enabled;
+    return enabled.get(d, [&d] {
+        namespace exp = sycl::ext::oneapi::experimental;
+        return d.get_backend() == sycl::backend::ext_oneapi_level_zero &&
+               d.get_info<sycl::info::device::max_compute_units>() == 128 &&
+               d.get_info<exp::info::device::architecture>() == exp::architecture::intel_gpu_bmg_g21;
+    });
+}
+
 template<int TG, int LPR>
 sycl::event launch_native_gu_fused(sycl::queue& q, size_t cap_groups, const unsigned long long* grp_ptr,
                                    const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
                                    const block_q8_1* xq, NativeExpertLayout L, block_q8_1* hq) {
     if constexpr (TG == 22) {
-        static const bool on = strata::env_auto("IQ2S_SLM_OPT") != 0;
-        const auto local_bytes = q.get_device().get_info<sycl::info::device::local_mem_size>();
+        // B50, 2560 x 640, 1-6 tokens: staging the whole 8 KiB grid in SLM
+        // beats fetching grid words through the cache. Keep explicit overrides.
+        static const int compact = strata::env_auto("IQ2S_SLM_OPT");
+        const auto dev = q.get_device();
+        const bool on = compact > 0 || (compact < 0 && !(L.n_embd == 2560 && L.n_ff == 640 && bmg_128(dev)));
+        const auto local_bytes = dev.get_info<sycl::info::device::local_mem_size>();
         const size_t needed = 16 * sizeof(uint32_t) + kEntriesPass * (kM8Rows * sizeof(float) +
                               (size_t) (L.n_embd / 32) * sizeof(block_q8_1));
         if (on && local_bytes >= needed) {
@@ -2532,15 +2547,14 @@ sycl::event launch_dequant_flat(sycl::queue& q, int ty, const void* vx, int64_t 
 // The grouped product of xmx_gemm_grouped with the weights still in GGUF blocks.  A work-group takes WM rows of one
 // expert and WN of its weight rows; for each KC values of K its work-items dequantize the WN x KC weights into local
 // memory (FP16, the dequantizers above: the values iq_dequant_f16 writes), and its sub-groups multiply them, each a
-// 32 x 64 tile of Y as 4 x 4 XMX accumulators, A read from X in global memory, B row-major from local memory.
+// 32 x 64 or 64 x 32 tile of Y (16 XMX accumulators), A from global memory, B row-major from local memory.
 // The dequantization and the products do not overlap (bench/results/2026-10-02-iq-gemm).
 namespace mx = sycl::ext::oneapi::experimental::matrix;
 namespace ix = sycl::ext::intel::experimental::matrix;
 namespace syclex = sycl::ext::oneapi::experimental;
 
 // [[maybe_unused]]: the device compiles for other GPUs leave out the code that uses GT_K (device_target.hpp)
-[[maybe_unused]] constexpr int GT_M = 8, GT_N = 16, GT_K = 16, G_SGM = 4, G_SGN = 4;
-constexpr int G_MS = GT_M * G_SGM, G_NS = GT_N * G_SGN;
+[[maybe_unused]] constexpr int GT_M = 8, GT_N = 16, GT_K = 16;
 
 // The 8 values a dequantizer hands one work-item, kept in registers: one run of 8, or two runs of 4 that are 16 apart
 // (the IQ4 formats), with their offsets in the 256-value piece.
@@ -2632,10 +2646,13 @@ struct Bih3Tile {
 // experts of more rows (32 sub-groups) decoded the weights half as often, and lost to dequantizing them first at 512
 // rows all the same (B70, IQ3_S/IQ4_XS and Q4_K/Q6_K experts of 2048 x 512; Q4_K/Q5_K's ran 4 times slower;
 // 2026-12-03).
-template<int TYPE>
+template<int TYPE, bool Tall>
 struct IqGemmKernel {
+    static constexpr int G_SGM = Tall ? 8 : 4, G_SGN = Tall ? 2 : 4;
+    static constexpr int G_MS = G_SGM * GT_M, G_NS = G_SGN * GT_N;
     static constexpr int WM = kIqGemmTileRows, WN = 128, KC = 128;
-    static constexpr int LDN = WN + 8;          // the tile's row stride in values (+8: rows start in other banks)
+    // The unpadded 32 KiB tile won for IQ3_XXS, IQ4_NL and IQ3_S on G21.
+    static constexpr int LDN = WN + (Tall && (TYPE == 18 || TYPE == 20 || TYPE == 21) ? 0 : 8);
     static constexpr int NSG_N = WN / G_NS, NSG = (WM / G_MS) * NSG_N, WG = NSG * 16;
     const sycl::half* X;
     IqGemmPtrs W;
@@ -2735,7 +2752,7 @@ struct IqGemmKernel {
     }
 
 #if !STRATA_DEVICE_NOT_INTEL
-    // One block of K for a sub-group's tile with all its 32 rows (WHOLE) or not.
+    // One block of K for a sub-group's tile with all its G_MS rows (WHOLE) or not.
     template<bool WHOLE>
     void block(sycl::sub_group sg, const sycl::half* x, int64_t rows, int64_t m0, int nl, int64_t k0,
                mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, GT_M, GT_N> (&c)[G_SGM][G_SGN]) const {
@@ -2814,11 +2831,24 @@ struct IqGemmKernel {
     }
 };
 
-template<int TYPE>
+bool bmg_tall_iq(const sycl::device& d) {
+    static const bool enabled = strata::env_auto("IQ_GEMM_TALL") != 0;
+    return enabled && bmg_128(d);
+}
+
+template<int TYPE, bool Tall = false>
 sycl::event launch_iq_gemm(sycl::queue& q, const sycl::half* X, const IqGemmPtrs& W, int64_t inter, float* Y,
                            int64_t ldy, const int32_t* bounds, int G, int64_t max_rows, int64_t N, int64_t K,
                            const Bih3Tile& bt = {}) {
-    using Kn = IqGemmKernel<TYPE>;
+    // Keep the work-group and accumulation order fixed. Reuse each SLM weight
+    // across twice as many rows on the two expert shapes measured on Arc B50.
+    if constexpr (!Tall && ((TYPE >= 16 && TYPE <= 22 && TYPE != 19) || TYPE == 42)) {
+        constexpr bool down = TYPE == 20 || TYPE == 42;
+        if (K == (down ? 640 : 2560) && N == (down ? 2560 : 1280) && inter == (down ? 0 : 640) &&
+            (TYPE != 42 || max_rows >= 128) && bmg_tall_iq(q.get_device()))
+            return launch_iq_gemm<TYPE, true>(q, X, W, inter, Y, ldy, bounds, G, max_rows, N, K, bt);
+    }
+    using Kn = IqGemmKernel<TYPE, Tall>;
     const int64_t tiles_m = (max_rows + Kn::WM - 1) / Kn::WM, nN = N / Kn::WN;
     const size_t row_bytes = TYPE == kBih3Tile ? 0 : iq_row_bytes(TYPE, K);
     return q.submit([&](sycl::handler& h) {

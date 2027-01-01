@@ -36,6 +36,7 @@ public:
     bool loaded() const { return weights_ != nullptr || iqr_loaded_; }
     /// Plan v0.3 P6: the GGUF blocks, for the verify window's multi-column head.
     const void* weights() const { return weights_; }
+    const void* xve_q5() const { return xve_q5_; }
     const strata::kernels::iqr::WeightDev* iqr_weight() const { return iqr_loaded_ ? &iqr_ : nullptr; }
     int8_t* iqr_xq() const { return iqr_xq_; }
     float* iqr_xs() const { return iqr_xs_; }
@@ -49,6 +50,7 @@ public:
 
 private:
     void* weights_ = nullptr;
+    void* xve_q5_ = nullptr;    // optional SIMD16 view; subset readers keep using weights_
     void* scratch_ = nullptr;
     uint32_t* sk_bits_ = nullptr;
     float* sk_scale_ = nullptr;

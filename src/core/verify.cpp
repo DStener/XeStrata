@@ -34,6 +34,7 @@
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/xve_q5.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/native_rope.hpp"
@@ -3055,7 +3056,10 @@ bool Verifier::record_window(int T, strata::gpu::Stream cs, std::string& err) {
                                             head_cand_, nullptr, cs, T);
                         scatter_indexed_rows(head_cand_logits_, head_cand_, n_cand, T, head_logits_, (int) n_vocab_, cs);
                     } else {
-                        native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                        if (head_->xve_q5() && T <= 8)
+                            xve_q5_mul(head_->xve_q5(), xq_, head_logits_, (int) n_vocab_, T, cs);
+                        else
+                            native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
                     }
                 }
             } catch (const std::exception& e) {

@@ -1354,7 +1354,22 @@ bool Runtime::drain_pass(bool& failed, bool quiet) noexcept {
 
 void Runtime::finish_all() noexcept {
     bool failed = false;
-    (void) drain_pass(failed, false);
+    if (!drain_pass(failed, false) || failed) return;
+    // Queue scratch (e.g. RunMapBuf) may call gpu::free, which looks up the
+    // owning runtime and submits barriers. Do this before static destruction
+    // invalidates the first device or destroys a runtime's watchdog state.
+    // Never hold g_runtimes_mutex across that recursive owner lookup.
+    std::vector<Runtime*> made;
+    {
+        std::lock_guard<std::mutex> lock(g_runtimes_mutex);
+        for (auto& r : runtimes())
+            if (r) made.push_back(r.get());
+    }
+    for (auto* r : made) {
+        decltype(items_) scratch;
+        std::lock_guard<std::mutex> lock(r->items_mutex_);
+        scratch.swap(r->items_);
+    }
 }
 
 #if !defined(_WIN32)

@@ -109,6 +109,7 @@
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/dflash2.hpp"
+#include "strata/program/split_dflash.hpp"
 #include "strata/core/dfly2.hpp"
 #include "strata/core/window_rows.hpp"
 #include "strata/core/coupled_draft.hpp"
@@ -856,6 +857,8 @@ void usage() {
                  "                       request picks); without --serve, picks the block drafter when all MIX experts\n"
                  "                       are GPU-resident with >= 2 GiB free VRAM, else the MTP\n"
                  "  --draft-model PACK   the DFlash2 pack (tools/dflash2_pack.py, setup fetches it)\n"
+                 "                       XESTRATA_SPLIT_DFLASH2=1: --serve --draft dflash2 on two layer stages,\n"
+                 "                       one request, shared pinned host memory, no pipelined windows\n"
                  "  --draft-conf P       DFlash2's window ends where its selector-probability product falls below P\n"
                  "                       (0 = the per-device default from the card's expert slots)\n"
                  "  --draft-rule df2|mtp|learn  a request without a draft= key under --draft auto (default learn)\n"
@@ -7411,6 +7414,7 @@ int main(int argc, char** argv) {
     }
     // Allocate the MTP weights before registering the large host arena with both CUDA contexts.
     strata::core::MtpDrafter mtp;
+    strata::program::SplitDflash split_taps;   // outlives captured drafter graphs
     strata::core::Dflash2Drafter df2;   // --draft dflash2|auto: the DFlash2 block drafter
     strata::core::Dfly2Drafter dfly2;   // --draft dfly2|auto (DFY2 pack): the DFly2-KV Zero-KV block drafter
     bool df2_loaded = false;
@@ -7439,10 +7443,14 @@ int main(int argc, char** argv) {
                              ke.blocked.c_str());
         }
     }
-    // --draft: which drafter proposes.  DFlash2 / DFly2-KV run on one card, one request at a time (this port):
-    // a layer split, batch slots or pipelined windows keep the MTP.
+    // Opt-in serial two-stage DFlash2 joins FP32 taps on the head's GPU.
+    // Other splits, batch slots and concurrent windows keep the MTP.
     bool want_df2 = (o.draft == "dflash2" || o.draft == "dfly2" || o.draft == "auto") && !o.draft_model.empty();
-    if (want_df2 && (multi_gpu || !stages.empty() || o.batch > 0 || o.pipeline_windows >= 2)) {
+    const bool split_df2 = want_df2 && o.draft == "dflash2" && !dfly2_mode && o.serve && !is_mix &&
+                           multi_gpu && stages.size() == 1 && last_st && !split_same && o.batch <= 0 &&
+                           o.pipeline_windows == 0 && o.draft_fallback == "none" && o.loop_ckpt.empty() &&
+                           strata::env_auto("SPLIT_DFLASH2") == 1;
+    if (want_df2 && !split_df2 && (multi_gpu || !stages.empty() || o.batch > 0 || o.pipeline_windows >= 2)) {
         std::fprintf(stderr, "xestrata generate: %s runs on one card, one request at a time: %s keeps the MTP\n",
                      dfly2_mode ? "DFly2-KV" : "DFlash2",
                      (multi_gpu || !stages.empty()) ? "a layer split" : o.batch > 0 ? "batch slots" : "pipelined windows");
@@ -7536,8 +7544,9 @@ int main(int argc, char** argv) {
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "xestrata generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
     }
     if (want_df2 && !df2_deferred) {
-        const strata::core::OnDevice on_df2(0);
-        const bool ok_load = dfly2_mode ? dfly2.load(o.draft_model, 0, err) : df2.load(o.draft_model, 0, err);
+        const int draft_dev = split_df2 ? last_st->dev : 0;
+        const strata::core::OnDevice on_df2(draft_dev);
+        const bool ok_load = dfly2_mode ? dfly2.load(o.draft_model, 0, err) : df2.load(o.draft_model, draft_dev, err);
         if (!ok_load) {
             if (o.draft == "auto") {
                 std::fprintf(stderr, "xestrata generate: %s not loaded (%s): the MTP continues\n",
@@ -7547,6 +7556,11 @@ int main(int argc, char** argv) {
                 return 1;
             }
         } else {
+            if (split_df2 && !split_taps.init(draft_dev, (int) last_st->lb, (int) g.n_layers, (int) g.n_embd,
+                                               df2.tap_layers(), g.hc > 1 && df2.causal(), err)) {
+                std::fprintf(stderr, "xestrata: %s\n", err.c_str());
+                return 1;
+            }
             df2_loaded = true;
             if (o.spec < 2) o.spec = dfly2_mode ? dfly2.block_size() : 6;
         }
@@ -7563,6 +7577,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     const int64_t n_vocab = (wo != nullptr) ? wo->ne1 : mix_loader.vocab_size();
+    if (split_df2 && (df2.n_embd() != g.n_embd || df2.vocab() != n_vocab)) {
+        std::fprintf(stderr, "xestrata: split DFlash2 hidden width or vocabulary mismatch\n");
+        return 1;
+    }
     strata::spec::StaticDrafter static_drafter;
     const int static_mode = static_drafter.configure((int32_t) n_vocab);
     bool static_selected = static_mode == 1;
@@ -8930,6 +8948,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        if (split_df2 && &st == last_st)
+            bind += (int64_t) df2.bind_bytes(st.head.row_bytes(), n_vocab, df2_vocab, &st.head);
         const int64_t room = stage_room(st.dev, true, st.ss, bind);
         const strata::core::OnDevice on(st.dev);
         // the expert arena is registered for device copies with CUDA0's context only: this GPU's fills and adaptive
@@ -11184,6 +11204,7 @@ int main(int argc, char** argv) {
             const bool peer_rx = stage_peer_rx_possible(prev_dev, st.dev);
             st.sp.set_stage(st.lb, i + 1 < stages.size() ? st.le : -1, i + 1 < stages.size() ? &stages[i + 1]->sp : nullptr);
             st.sp.set_peer_rx_hint(peer_rx);
+            if (split_df2) st.sp.set_taps(df2.tap_layers(), 0, 2048, g.hc > 1 && df2.causal());
             void* st_borrow = nullptr;
             uint64_t st_borrow_bytes = 0;
             if (lend_first >= 0) {
@@ -11214,6 +11235,15 @@ int main(int argc, char** argv) {
             cpu_share_default_ok(g, xcache, srcp == &src ? &src : nullptr)) {
             sp.set_cpu_pool(&pool);
             arm_share_rule(link_gbps, g, (int64_t) xcache.slots(), pool.workers(), "serve");
+        }
+        // On asymmetric links, spare the second stage small expert transfers. Only that stage
+        // may own the pool: adjacent prompt chunks can overlap across devices.
+        const char* split_share = strata::env_get("SPLIT_PREFILL_CPU");
+        if (split_share && std::strcmp(split_share, "1") == 0 && multi_gpu && stages.size() == 1 &&
+            o.batch <= 0 && o.pipeline_windows == 0 && !o.no_pool && !is_mix && srcp == &src &&
+            strata::prefill::cpu_share_setting() != 0.0 && cpu_share_default_ok(g, stages[0]->cache, &src)) {
+            stages[0]->sp.set_cpu_pool(&pool);
+            std::fprintf(stderr, "xestrata serve: second stage uses the CPU prefill share\n");
         }
         mem_mark("before the prompt path init");
         const bool df2_next_mix = g.hc > 1 && (df2_loaded ? df2.causal() : df2_shape.causal);
@@ -11448,6 +11478,7 @@ int main(int argc, char** argv) {
                         (int64_t) gs.cache.slots() < (gs.le - gs.lb) * g.n_expert)
                         gs.ver.set_always_publish(true);
                     if (is_mix) gs.ver.set_mix_loader(&gs.mix);
+                    if (split_df2) gs.ver.set_taps(df2.tap_layers(), g.hc > 1 && df2.causal());
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr,
                                        batch_mtp ? batch_rows : std::max(o.spec, o.batch), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
@@ -11670,18 +11701,37 @@ int main(int argc, char** argv) {
                     if (sh.rows != nullptr || (sh.subset != nullptr && sh.subset->zero_copy()))
                         df2.share_head({sh.rows, sh.vocab_dev, sh.n, sh.type, sh.subset});
                 }
-                if (!df2.bind(wt, g, &native_head, df2_vocab, err)) {
+                if (!df2.bind(split_df2 ? last_st->wt : wt, g, split_df2 ? &last_st->head : &native_head, df2_vocab, err)) {
                     std::fprintf(stderr, "xestrata serve: %s\n", err.c_str());
                     return 1;
                 }
+                if (split_df2) {
+                    if (ver.n_taps() != split_taps.front() || ver.n_taps() + last_st->ver.n_taps() != (int) df2.tap_layers().size()) {
+                        std::fprintf(stderr, "xestrata: DFlash2 stage tap count mismatch\n");
+                        return 1;
+                    }
+                    std::fprintf(stderr, "xestrata: DFlash2 FP32 split taps %d+%d, drafter GPU %d\n",
+                                 ver.n_taps(), last_st->ver.n_taps(), last_st->dev);
+                }
                 df2.set_max_drafts(o.spec - 1);
-                if (!df2.prepare(ver.tap_dev(), err)) {
+                if (!df2.prepare(split_df2 ? split_taps.data() : ver.tap_dev(), err)) {
                     std::fprintf(stderr, "xestrata serve: %s\n", err.c_str());
                     return 1;
                 }
             }
         }
+        const auto df2_rows = [&] { return split_df2 ? split_taps.data() : ver.tap_dev(); };
+        const auto join_window = [&](int rows, std::string& why) {
+            if (!split_df2) return true;
+            if (!df2.context_wait(why)) return false;
+            return split_taps.window_rows(ver.tap_dev(), last_st->ver.tap_dev(), rows, why);
+        };
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
+        // The drafter lives on the last device, but only stage zero reads PLE.
+        // Share its read-ahead queue only when no batch or pipeline can race it.
+        if (multi_gpu && !pipe && o.batch <= 0 && use_mtp && ss.ple.ready() &&
+            strata::env_auto("SPLIT_MTP_PLE") == 1)
+            mtp.set_ple_source(ss);
         // --batch-mtp: each slot's drafter reads its two window rows' final residuals from a buffer of its own
         std::vector<float*> slot_mtp_rows;
         struct SlotRowsFree {
@@ -12554,7 +12604,15 @@ int main(int argc, char** argv) {
         // tokens never.
         static const bool split_mtp_batch =
             strata::program::draft_kv::split_env_on(strata::env_get("SPLIT_MTP_BATCH"));
-        if (!dfly2_mode && (df2_loaded || df2_deferred)) {
+        if (split_df2) {
+            sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos, std::string& e) {
+                return split_taps.send(taps, rows, pos, e);
+            };
+            last_st->sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos, std::string& e) {
+                return df2.context_wait(e) && split_taps.join(taps, rows, pos, e) &&
+                       df2.context(split_taps.data(), rows, pos, e);
+            };
+        } else if (!dfly2_mode && (df2_loaded || df2_deferred)) {
             sp.on_taps = [&](const float* taps, int64_t rows, int64_t p0, std::string& e) -> bool {
                 // keep the DFlash2 ring current (auto: even when the MTP drafts); not yet loaded: nothing to keep
                 return !df2_loaded || df2.context(taps, rows, p0, e);
@@ -13866,7 +13924,8 @@ int main(int argc, char** argv) {
         const auto eff_df2_slots = [&]() -> long long {
             const int64_t tot_exp =
                 is_mix ? (int64_t) mix_loader.total_expert_count() : (int64_t) g.n_layers * g.n_expert;
-            const int64_t res_exp = is_mix ? (int64_t) mix_loader.gpu_expert_count() : (int64_t) xcache.slots();
+            const int64_t res_exp = is_mix ? (int64_t) mix_loader.gpu_expert_count() :
+                (int64_t) xcache.slots() + (split_df2 ? (int64_t) last_st->cache.slots() : 0);
             if (is_mix && mix_loader.all_gpu_resident()) return 12288ll;
             if (tot_exp > 0) return (long long) ((12288ll * std::min(res_exp, tot_exp)) / tot_exp);
             return (long long) xcache.slots();
@@ -17110,7 +17169,12 @@ int main(int argc, char** argv) {
                     // the ring goes on from the live conversation, or starts over (a parked or edited one)
                     bool cold = false;
                     df2.begin_request(ids32.data(), n, reread_to > 0 ? 0 : resume, &cold);
-                    sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048, g.hc > 1 && df2.causal());
+                    const int64_t first = std::max<int64_t>(0, n - 2047);
+                    sp.set_taps(df2.tap_layers(), first, 2048, g.hc > 1 && df2.causal());
+                    if (split_df2) {
+                        split_taps.begin(first);
+                        last_st->sp.set_taps(df2.tap_layers(), first, 2048, g.hc > 1 && df2.causal());
+                    }
                 }
             }
             tr("request", n, geni ? 1 : 0);
@@ -17357,7 +17421,7 @@ int main(int argc, char** argv) {
                     if (!ver.commit(T, e) || (use_mtp && mtp.loaded() && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e)))
                         return false;
                     if (df2_loaded && !dfly2_mode) {
-                        if (!df2.context(ver.tap_dev(), T, q, e)) return false;
+                        if (!join_window(T, e) || !df2.context(df2_rows(), T, q, e)) return false;
                         df2.note_rows(win.data(), T, q);
                     }
                     q += T;
@@ -19447,7 +19511,7 @@ int main(int argc, char** argv) {
                 const bool sampled_tree = !req_sp.greedy && req_sp.temperature > 0.0f && cur_mtp && mtp.coupled() &&
                                           mtp.n_draft_dists() > 0 &&
                                           strata::core::draft_verify_traversal_active();
-                if (!dfly2_mode && !pcut.split_bonus && T == full_T && !first_window && !from_sfx && !masked && !script.active() && !no_repeat.active() &&
+                if (!split_df2 && !dfly2_mode && !pcut.split_bonus && T == full_T && !first_window && !from_sfx && !masked && !script.active() && !no_repeat.active() &&
                     req_bias.empty() &&
                     req_logprobs < 0 && fol == nullptr && hist_n == 0 && (req_sp.greedy || sampled_tree) &&
                     (df2_tree_cand || strata::spec::OmegaTreeBuilder::enabled()) && ver.tree_verify_supported() &&
@@ -19725,6 +19789,15 @@ int main(int argc, char** argv) {
                     ++t2_rej[a];
                     if (mtp.top2(a) == outv[(size_t) a]) ++t2_hit[a];
                 }
+                // The rejected suffix never reaches the draft ring. Transfer only
+                // the committed prefix, after the acceptance and stop cuts.
+                if (split_df2 && cur_df2 && ss.ple.ready() && outv[(size_t) a] >= 0) {
+                    uint32_t rows[strata::kernels::PLE_N_HEADS];
+                    int32_t prev[] = {a ? window[(size_t) a - 1] : ss.ple_prev[1], window[(size_t) a]};
+                    strata::kernels::ngram_rows(&outv[(size_t) a], prev, 1, ss.ple.consts, rows);
+                    ss.ple.table->prefetch_rows(rows);
+                }
+                if (!join_window(a + 1, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                 const Clock::time_point tw1 = Clock::now();
                 if (!first_window && cur_df2 && !dfly2_mode) {
                     const double win_ms = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
@@ -19846,7 +19919,7 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                     if (df2_loaded && !dfly2_mode && (cur_df2 || req_probe == -2)) {
-                        if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
+                        if (df2.context_async(df2_rows(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
                     }
                     const auto wide_t0 = Clock::now();
                     int32_t wx = outv[(size_t) a];
@@ -20024,7 +20097,7 @@ int main(int argc, char** argv) {
                     next_skip_neural = true;
                     next_skip_for_copy = skip_for_copy_next;
                     if (df2_loaded && !dfly2_mode && (cur_df2 || req_probe == -2)) {
-                        if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
+                        if (df2.context_async(df2_rows(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
                         else drafted = false;
                     }
                     if (drafted && use_mtp && !mtp_desynced && mtp.loaded()) {
@@ -20094,7 +20167,22 @@ int main(int argc, char** argv) {
                         df2_started = Clock::now();
                         int32_t dd[strata::core::Dflash2Drafter::kMaxDrafts] = {};
                         float pp[strata::core::Dflash2Drafter::kMaxDrafts] = {};
-                        drafted = df2.draft(ver.tap_dev(), a + 1, p, outv[(size_t) a], dd, pp, err);
+                        drafted = df2.draft(df2_rows(), a + 1, p, outv[(size_t) a], dd, pp, err);
+                        // Launch the predicted prefix's SSD reads before adaptive
+                        // swaps and the next window's host-side planning. The
+                        // verifier still checks the complete row keys on reuse.
+                        if (drafted && split_df2 && ss.ple.ready() && o.draft_conf > 0.0) {
+                            const int cap = std::min(S_r, df2_width);
+                            const int keep = strata::spec::df2_window(pp, cap, df2_conf);
+                            int32_t prev[] = {ss.ple_prev[1], outv[(size_t) a]};
+                            for (int i = 0; i < keep - 1 && dd[i] >= 0; ++i) {
+                                uint32_t rows[strata::kernels::PLE_N_HEADS];
+                                strata::kernels::ngram_rows(dd + i, prev, 1, ss.ple.consts, rows);
+                                ss.ple.table->prefetch_rows(rows);
+                                prev[0] = prev[1];
+                                prev[1] = dd[i];
+                            }
+                        }
                         for (size_t i = 0; i < drafts.size() && i < (size_t) df2_width - 1; ++i) {
                             drafts[(size_t) i] = dd[i];
                             dprob[(size_t) i] = pp[i];
@@ -20115,14 +20203,14 @@ int main(int argc, char** argv) {
                     // --draft auto: keep the idle DFlash2 ring current with this window's accepted rows (not in the
                     // start's measurement: its MTP arm is timed as the MTP alone runs)
                     if (drafted && df2_loaded && !dfly2_mode && !cur_df2 && req_probe == -2) {
-                        if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
+                        if (df2.context_async(df2_rows(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
                     }
                 } else if (!drafted) {
                     drafted = true;
                 } else if (df2_loaded && !dfly2_mode && (cur_df2 || req_probe == -2)) {
                     // the request's last window (stop or length): no draft follows it, but its committed rows are
                     // the next turn's history - note them as plain's loop does, with their context for the log
-                    if (df2.context_async(ver.tap_dev(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
+                    if (df2.context_async(df2_rows(), a + 1, p, err)) df2.note_rows(window.data(), a + 1, p);
                 }
                 // Persist the accepted rows even when no next draft is needed. The conversation image already
                 // carries this layer's K/V; saving speculative bytes here makes a resumed turn read the wrong prefix.

@@ -24,6 +24,40 @@ Combine two or more GPUs in one PC — including mixed Intel, AMD, and NVIDIA ca
 | **Elastic pool & replicas** | `--orchestration auto\|throughput` / `"replicas": N` | Running independent engines per GPU for concurrent bursts (auto-scaled standby GPUs) |
 | **Split serving** | Config JSON `"split_serve": true` | Dedicating one GPU to prefill and another to decode so long prompts never stall decode |
 
+## Dual Arc Pro B50 setup
+
+On Linux, install the Ubuntu 26.04 DEB and run setup as your regular user.
+
+```bash
+sudo apt install ./xestrata-free_*_amd64.deb
+xestrata --setup --yes
+```
+
+With two Arc Pro B50 cards with 16 GiB each, at least 36 GiB of usable physical RAM as reported by the OS,
+and at least eight logical CPUs, setup selects the original Qwen3.8-Flash-Next GSQ-RCO IQ3_XXS.
+Keep at least 85 GB free on an NVMe filesystem for the model and setup artifacts. Use `--data-dir`
+to select that filesystem. Setup downloads the pinned weights on first run, writes the user configuration,
+and starts the API on port 8095. Subsequent runs use `xestrata`.
+
+The profile selects a 26/22 layer split, 512K context with YaRN ×2 and I6R, direct PLE reads, split DFlash2,
+and the packed XVE head. It serves one request at a time. An explicit GPU or tuning choice uses regular setup.
+
+## Experimental two-stage DFlash2
+
+For the native Qwen3.8 GGUF engine, `XESTRATA_SPLIT_DFLASH2=1` enables an explicit
+`--serve --draft dflash2 --draft-model PACK --spec 8 --pipeline-windows 0` on a two-device layer split.
+This is **not** tensor parallelism: both stages collect their own target activations. The first stage
+sends its FP32 columns through shared pinned memory; the last stage joins them in pack order and runs
+the drafter next to the output head. The target still verifies proposals. Check for `DFlash2 FP32 split taps`
+in the engine log. Both devices must contribute taps; registration failure or an incompatible pack fails startup.
+Use a single request, no batch slots, no Loop adapter and no MTP fallback. As with standalone DFlash2,
+parking conversations and saving MTP state are unavailable. `--draft auto` retains its previous split policy.
+
+On Intel G21, `XESTRATA_XVE_Q5_HEAD=1` independently enables a SIMD16 layout for the 2560 × 248320 Q5_K
+output matrix. The GGUF and its scales are unchanged. It needs about 426 MiB extra on the last card because
+the original remains available to the draft vocabulary and other consumers. Benchmark the full workload:
+the additional allocation can evict experts. Outside the dual B50 profile, both features are opt-in.
+
 ## Layer split and helper cache
 
 ```bash

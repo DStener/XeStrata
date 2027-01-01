@@ -94,6 +94,8 @@ DRAFTERS = {
         0.79, 0.41, "NOTICE-Qwen4-35B-A3B.md"),
 }
 DEFAULT = "qwen3.8-flash-next"
+QWEN_FLASH_NEXT_PACK_REPO = "DStener/Qwen3.8-Flash-Next-DFlash2-XeStrata"
+QWEN_FLASH_NEXT_PACK_REVISION = "e6cf973ee9b7b6d4130e102b306456f9985c5caf"
 # the Qwen3.8 drafter's names, for the callers that knew only it (setup's)
 REPO = DRAFTERS[DEFAULT].repo
 REVISION = DRAFTERS[DEFAULT].revision
@@ -297,6 +299,19 @@ def fetch(d: Drafter, out: Path):
             print("The DFlash2 drafter is already here: %s" % (out / d.pack_name))
         notices(d, out)
         return
+    if d.key == DEFAULT:
+        size, sha = d.converted_pin
+        url = (f"https://huggingface.co/{QWEN_FLASH_NEXT_PACK_REPO}/resolve/"
+               f"{QWEN_FLASH_NEXT_PACK_REVISION}/{d.converted_name}")
+        if online(url):
+            print(f"  Fetching the pinned DFlash2 pack from {QWEN_FLASH_NEXT_PACK_REPO}")
+            try:
+                download(url, out / d.converted_name, size, sha)
+            except SystemExit as exc:
+                print(f"  {exc}; trying the original Inco AI checkpoint", file=sys.stderr)
+            else:
+                notices(d, out)
+                return
     if d.legacy:
         legacy = out / d.legacy
         if legacy.is_file() and legacy.stat().st_size > 0:

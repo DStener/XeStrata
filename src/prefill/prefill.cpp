@@ -7538,6 +7538,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
         pt.mark(kPfStart, cs);
         if (next_ != nullptr) {
+            if (on_taps && tap_rows > 0) {
+                if (!strata::gpu::stream_sync(m.cs)) { err = strata::gpu::last_error(); return false; }
+                if (!on_taps(tap_dev_, tap_rows, p0 + tap_t0, err)) return false;
+            }
             Prefill* np = next_->local_next();
             if (np != nullptr) np->loop_cd_in_thinking_ = chunk_think_before;
             const bool bf16 = (m.hand_codec == strata::core::HandoffCodec::Bf16);
@@ -8064,7 +8068,14 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
     // (an explicit STRATA_PREFILL_LM_TOKENS may be one chunk: the A/B against the default path, experts aside)
     const int64_t min_s = lm_tokens_env() > 0 ? m.T : 2 * m.T;
     if (n < min_s) { why = "a short prompt"; return 0; }
-    const int64_t want = lm_tokens_env() > 0 ? lm_tokens_env() : (mix_mode ? kLmDefaultMixTokens : kLmDefaultTokens);
+    // On the two-stage 1K layout a single 8K super-chunk serializes the
+    // devices and may spill residuals to host memory. Feed stage two earlier
+    // on medium reads; keep long reads wide to amortize expert transfers.
+    static const bool early_pipe = strata::env_auto("LM_EARLY_PIPE") == 1;
+    const bool medium = early_pipe && split && !mix_mode && m.T == 1024 && n > 4096 && n <= 16384 &&
+                        (n <= 8192 || n > 12288);
+    const int64_t want = lm_tokens_env() > 0 ? lm_tokens_env() :
+                         medium ? 4096 : mix_mode ? kLmDefaultMixTokens : kLmDefaultTokens;
     int64_t S = std::max<int64_t>(min_s, want / m.T * m.T);
     S = std::min<int64_t>(S, (n + m.T - 1) / m.T * m.T);
     if (cap > 0) {
@@ -8093,11 +8104,13 @@ int64_t Prefill::lm_prepare(int64_t n, std::string& why, int64_t cap) {
         return (uint64_t) s * per + (uint64_t) lm_table_ints(NE, s * K, G) * 4 + 4608 + grp_bytes +
                (r_dev ? 0 : (uint64_t) m.T * D * 4 + 256) + peer_in_bytes + lm_bf16_bytes;
     };
+    // lm_prepare_chain runs on the first stage's thread. Query and allocate on the
+    // receiving stage's device too, not just while preparing the GDN scratch.
+    const core::OnDevice on_dev(m.device);
     // Pre-allocate GDN chunked-scan scratch (~13 MiB) inside PrefillVramBudget before lb.dev consumes free VRAM,
     // because PrefillVramBudget enforces a 128 MiB reserve for AuxGdnChunk on first acquire; starving it here forces
     // every GDN layer onto the slow token-by-token fallback.
     if (g.ssm_k_heads > 0 && g.ssm_v_heads > 0 && m.cs != nullptr) {
-        const core::OnDevice on_dev(m.device);
         (void) gdn_chunk_prepare(core::Runtime::get().stream(m.cs), g.ssm_k_heads, g.ssm_v_heads, m.T);
     }
     size_t free_b = 0, total_b = 0;
@@ -8993,32 +9006,62 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
             if (j == 0 || ents[j - 1].e != ents[j].e) last_ent.push_back(j);
             else last_ent.back() = j;
         }
+        // Layer-major MMQ: point products at the resident weights or the DMA ring
+        // instead of copying every expert into a second device buffer. Keep the
+        // original expert order, group boundaries and floating-point reductions.
+        static const bool direct_lm = strata::env_auto("LM_DIRECT_MMQ") == 1;
+        bool direct = direct_lm && use_mmq && lay.native && m.mring && m.tab_dev && mmq_tab_on() &&
+                      sizeof(const uint8_t*) == 2 * sizeof(int32_t) && E <= 2 * NE;
+        if (direct) {
+            const auto& f = lay.fmt[(size_t) l];
+            direct = f.up_off == mmq::matrix_bytes(f.gu_type, FF2, N) / 2 && f.down_off % 16 == 0;
+        }
+        if (direct) {
+            m.tab_host.resize(2 * (size_t) E);
+            for (size_t j = 0, u = 0; j < ents.size(); ++j) {
+                const int32_t e = ents[j].e;
+                if (j && e != ents[j - 1].e) ++u;
+                const uint8_t* ptr = resident_at(l, e) ? m.cache->device_slot(m.host_res[(size_t) l * NE + e])
+                                                      : m.mring + (u % MMQ_RING) * MMQ_SLOT();
+                if (!ptr || (uintptr_t) ptr % 16 != 0) { direct = false; break; }
+                std::memcpy(m.tab_host.data() + 2 * j, &ptr, sizeof ptr);
+            }
+            if (direct) m.tab_host.to_device(m.tab_dev, cs);
+        }
+        // The routing sync above drained the preceding layer. Within one layer,
+        // retire slots only after the last down product using them has run.
+        // At most one group is being assembled while one more is staged.
+        static_assert(MMQ_RING >= 2 * MMQ_GROUP);
+        int release[MMQ_RING];
+        std::fill_n(release, MMQ_RING, -1);
+        int last_copy = -1;
         int stage_next = 0;
         auto stage_one = [&](size_t u) -> bool {
             const int32_t e = uniq[u];
             if (resident_at(l, e)) return true;
             if (m.src == nullptr) { err = "prefill (layer-major): an expert is neither resident nor in a source"; return false; }
-            const int sl = stage_next;
+            const int sl = direct ? (int) (u % MMQ_RING) : stage_next;
+            uint8_t* dst = direct ? m.mring + (size_t) sl * MMQ_SLOT() : m.stage_dev[sl];
             stage_next = (stage_next + 1) % STAGE;
             const auto tq = Clock::now();
             const bool tr = m.src->transient(l, e);
             const bool pinned = !tr && m.src->pinned(l, e);
             const uint8_t* b = pinned ? m.src->blob(l, e) : nullptr;
             if (pinned && !b) { err = "prefill (layer-major): expert source has no blob"; return false; }
-            if (m.stage_live[sl]) strata::gpu::stream_wait_event(m.copy, m.used[m.used_of[sl]]);
-            if (pinned) {
-                // DMA straight from the page-locked arena
-                strata::gpu::copy_async(m.stage_dev[sl], b, (size_t) lay.blob_bytes(l, e), m.copy);
-                ++stats_.experts_dma;
-            } else {
+            if (!pinned) {
                 m.stager->pass(job_of[u]);   // the prefetched jobs below it the routing skipped get no DMA
-                const uint8_t* hb = m.stager->wait(job_of[u]);
+                b = m.stager->wait(job_of[u]);
                 if (m.stager->failed.exchange(false)) { err = "prefill: the expert source could not copy a blob"; return false; }
-                strata::gpu::copy_async(m.stage_dev[sl], hb, (size_t) lay.blob_bytes(l, e), m.copy);
-                m.stager->issued_one(job_of[u], m.copy);
             }
-            strata::gpu::event_record(m.copied[sl], m.copy);
-            m.stage_live[sl] = true;
+            const int dep = direct ? release[sl] : (m.stage_live[sl] ? m.used_of[sl] : -1);
+            if (!strata::gpu::copy_async_after(dst, b, (size_t) lay.blob_bytes(l, e), m.copy,
+                                               dep < 0 ? nullptr : m.used[dep], m.copied[sl])) {
+                err = std::string("prefill (layer-major): staging an expert: ") + strata::gpu::last_error();
+                return false;
+            }
+            if (pinned) ++stats_.experts_dma;
+            else m.stager->issued_one(job_of[u], m.copy);
+            if (!direct) m.stage_live[sl] = true;
             stage_of[u] = sl;
             stats_.ms_experts_host += ms_since(tq);
             ++stats_.experts_streamed;
@@ -9042,7 +9085,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
             const bool first_ent = j == 0 || ents[j - 1].e != e;
             if (first_ent) {   // the next expert: staged ahead, waited for, its blob located
                 if (j > 0) ++u;
-                while (staged < uniq.size() && staged <= u + (size_t) STAGE - 1) {
+                const size_t ahead = direct ? MMQ_GROUP : STAGE - 1;
+                while (staged < uniq.size() && staged <= u + ahead) {
                     if (!stage_one(staged)) return false;
                     ++staged;
                 }
@@ -9050,6 +9094,8 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                     blob_dev = m.cache->device_slot(m.host_res[(size_t) l * NE + e]);
                     ++stats_.experts_resident;
                     ++lm_resident;
+                } else if (direct) {
+                    last_copy = stage_of[u];
                 } else {
                     pt.mark(kPfWaitCopy, cs);
                     strata::gpu::stream_wait_event(cs, m.copied[stage_of[u]]);
@@ -9086,12 +9132,12 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                         blob_dequant_f16(blob_dev, gu16, d16, cs, (int) N, (int) FF);
                     }
                 }
-            } else {
+            } else if (!direct) {
                 const auto& f = lay.fmt[(size_t) l];
                 mmq::gather_native(blob_dev, blob_dev + f.up_off, mmq_gub / 2, blob_dev + f.down_off, mmq_db,
                                    grp_gu + q * mmq_gub, grp_d + q * mmq_db, cs);
             }
-            if (j == last_ent[u] && stage_of[u] >= 0) {   // the blob is read: its ring slot is free
+            if (!direct && j == last_ent[u] && stage_of[u] >= 0) {   // the blob is read: its ring slot is free
                 strata::gpu::event_record(m.used[stage_of[u]], cs);
                 m.used_of[stage_of[u]] = stage_of[u];
             }
@@ -9117,10 +9163,18 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
             } else {
                 pt.mark(kPfGemmGU, cs);
                 mmq::quantize(lb.mixed, d_row_tok + gp.r0, m.Xq, mmq_gt, N, N, gp.nr, cs);
+                // The copy queue is in order. Only the last DMA of this group
+                // gates the products; activation quantization can overlap it.
+                if (last_copy >= 0 && !strata::gpu::stream_wait_event(cs, m.copied[last_copy])) {
+                    err = strata::gpu::last_error();
+                    return false;
+                }
+                last_copy = -1;
                 mmq::Product gu;
                 gu.w = grp_gu; gu.type = mmq_gt; gu.w_rows = FF2; gu.w_cols = N; gu.expert_bytes = mmq_gub;
                 gu.n = ngx; gu.xq = m.Xq; gu.bounds = d_bounds + gp.b_at; gu.ids = m.ids_identity;
                 gu.total_rows = gp.nr; gu.max_rows = gp.maxr; gu.rows = gp.nr; gu.dst = m.GU; gu.ld_dst = FF2;
+                if (direct) gu.wtab = reinterpret_cast<const uint8_t* const*>(m.tab_dev) + gp.j0;
                 const bool fused = m.mmq_ctx->run_swiglu(gu, m.Hq, mmq_dt, gp.nr, 0, !lay.native, cs);
                 if (!fused) {
                     m.mmq_ctx->run(gu, cs);
@@ -9132,7 +9186,21 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                 dn.w = grp_d; dn.type = mmq_dt; dn.w_rows = N; dn.w_cols = FF; dn.expert_bytes = mmq_db;
                 dn.n = ngx; dn.xq = m.Hq; dn.bounds = d_bounds + gp.b_at; dn.ids = m.ids_identity;
                 dn.total_rows = gp.nr; dn.max_rows = gp.maxr; dn.rows = gp.nr; dn.dst = m.Dm; dn.ld_dst = N;
+                if (direct) { dn.wtab = gu.wtab; dn.woff = lay.fmt[(size_t) l].down_off; }
                 m.mmq_ctx->run(dn, cs);
+                if (direct) {
+                    int fence = -1;
+                    for (size_t k = u + 1; k > 0 && last_ent[k - 1] >= gp.j0; --k) {
+                        const int sl = stage_of[k - 1];
+                        if (sl < 0 || last_ent[k - 1] > j) continue;
+                        if (fence < 0) fence = sl;
+                        release[sl] = fence;
+                    }
+                    if (fence >= 0 && !strata::gpu::event_record(m.used[fence], cs)) {
+                        err = strata::gpu::last_error();
+                        return false;
+                    }
+                }
             }
             pt.mark(kPfCombine, cs);
             moe_scatter_add(m.Dm, d_u_tok + gp.u_at, d_u_off + gp.uo_at, d_u_rows + gp.r0, d_u_w + gp.r0, gp.nu,
@@ -10101,6 +10169,10 @@ bool Prefill::run_layer_major(const int64_t* tokens, int64_t n, int64_t pos0, st
                 err = std::string("prefill (layer-major): the layer split's hand-off: ") + strata::gpu::last_error();
                 return false;
             }
+            // Publish the front-stage DFlash rows before the receiving worker starts.
+            const int64_t first = std::max(pos0 + sc0, tap_first_);
+            const int64_t tapped = pos0 + sc0 + Sn - first;
+            if (on_taps && tap_dev_ && tapped > 0 && !on_taps(tap_dev_, tapped, first, err)) return false;
             // this stage's state is at the super-chunk's end now
             if (on_stage_chunk && !on_stage_chunk(pos0 + sc0 + Sn, err)) return false;
             Prefill* const nx = lm_next();

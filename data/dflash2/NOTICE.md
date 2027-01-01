@@ -15,7 +15,8 @@ SHA-256 of each pack.
 The idea of the Q4_0 selector tables is nazeshinjite's (Apache-2.0): the community GGUF
 [nazeshinjite/Qwen3.8-Flash-Next-DFlash2-GGUF](https://huggingface.co/nazeshinjite/Qwen3.8-Flash-Next-DFlash2-GGUF)
 stores the codebooks as Q4_0, and `tools/dflash2_pack.py --q4_0-selector` / `--convert-selector` writes exactly those
-bytes. Nothing is hosted by XeStrata: setup converts the verified Q4_0 pack on the person's own computer.
+bytes. The DStener XeStrata fork also mirrors the verified pack on Hugging Face. Setup verifies the mirror against
+the same SHA-256 pin and can still pack the original checkpoint locally.
 
 This file and `LICENSE` are copied next to the drafter file (`<data folder>/dflash2/`) when setup fetches it, and are
 part of XeStrata's own tree. XeStrata's code stays LGPL-3.0-or-later; this drafter's weights are Apache-2.0.

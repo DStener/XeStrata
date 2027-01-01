@@ -36,6 +36,7 @@
 // the multi-column kernel with NCOLS = 1 and the ncols = 1 layout (4 warps, 1 row, or 4 rows for small K) is the
 // single-column path, so both share one set of dot-product traits.  A warp is a sub-group of 32.
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/xve_q5.hpp"
 #include "strata/kernels/q8_act.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/verify_kernels.hpp"
@@ -765,6 +766,88 @@ struct Swiglu {
     }
 };
 }  // namespace native_q8
+
+// In each strip a lane reads four adjacent low-code words (in four
+// SIMD16 planes), one high-code word, a scale pair and the block scales.
+// Pre-expand the 6-bit metadata once. No FP16 scales are recomputed.
+void xve_q5_pack(const void* weights, void* packed, int rows, void* stream) {
+    auto& q = validate_stream(stream);
+    const auto* w = static_cast<const Q5KBlock*>(weights);
+    auto* out = static_cast<uint32_t*>(packed);
+    q.parallel_for(sycl::range<1>((size_t) rows * 5 * 16), [=](sycl::id<1> id) {
+        const size_t strip = id[0] / 16;
+        const int lane = (int) (id[0] % 16), i = lane % 8;
+        const Q5KBlock* b = w + 2 * strip + lane / 8;
+        auto* p = out + strip * kXveQ5Words;
+        const auto v = Q5KTraits::load(b, i);
+        p[lane] = v.vl0.x; p[16 + lane] = v.vl0.y;
+        p[32 + lane] = v.vl1.x; p[48 + lane] = v.vl1.y;
+        // Four 2-bit pairs in each byte are distributed over four lanes.
+        uint32_t hi = 0;
+        for (int k = 0; k < 16; ++k) {
+            const int j = k / 8 * 16 + (i & 1) * 8 + k % 8;
+            hi |= ((uint32_t(b->qh[j]) >> (i & ~1)) & 3u) << (2 * k);
+        }
+        p[64 + lane] = hi;
+        if (!(i & 1)) p[80 + lane / 2] = sycl::bit_cast<uint32_t>(v.sc);
+        if (!i) p[88 + lane / 8] = sycl::bit_cast<uint32_t>(v.dm);
+    });
+}
+
+template<int C>
+static void xve_q5_dispatch(sycl::queue& q, const uint32_t* packed, const Q81Block* x, float* y, int rows) {
+    q.parallel_for(sycl::nd_range<1>((size_t) ((rows + 7) / 8) * 128, 128),
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(STRATA_SUB_GROUP(16))]] {
+        if constexpr (STRATA_DEVICE_NOT_INTEL) return;
+        const auto sg = it.get_sub_group();
+        const int row = (int) it.get_group(0) * 8 + (int) sg.get_group_linear_id();
+        if (row >= rows) return;
+        const int lane = (int) sg.get_local_linear_id();
+        float acc[C] = {};
+        for (int k = 0; k < 5; ++k) {
+            const auto* p = packed + ((size_t) row * 5 + k) * kXveQ5Words;
+            Q5KTraits::W v;
+            v.vl0 = {(int) p[lane], (int) p[16 + lane]};
+            v.vl1 = {(int) p[32 + lane], (int) p[48 + lane]};
+            const uint32_t hi = p[64 + lane];
+            const auto spread = [](uint32_t b) {
+                b = (b | (b << 12)) & 0x000f000fu;
+                return (int) ((b | (b << 6)) & 0x03030303u);
+            };
+            v.vh0 = {spread(hi & 255), spread((hi >> 8) & 255)};
+            v.vh1 = {spread((hi >> 16) & 255), spread(hi >> 24)};
+            const uint32_t sc = p[80 + lane / 2];
+            for (int j = 0; j < 4; ++j) v.sc[j] = uint8_t(sc >> (8 * j));
+            v.dm = sycl::bit_cast<half2>(p[88 + lane / 8]);
+#pragma unroll
+            for (int j = 0; j < C; ++j)
+                acc[j] += Q5KTraits::apply(v, x + j * 80 + (2 * k + lane / 8) * 8, lane % 8);
+        }
+#pragma unroll
+        for (int j = 0; j < C; ++j) {
+            const float sum = mmvq_sg_sum<16>(sg, acc[j]);
+            if (!lane) y[(size_t) j * rows + row] = sum;
+        }
+    });
+}
+
+void xve_q5_mul(const void* packed, const void* activations, float* logits, int rows, int cols, void* stream) {
+    auto& q = validate_stream(stream);
+    const auto* w = static_cast<const uint32_t*>(packed);
+    const auto* x = static_cast<const Q81Block*>(activations);
+    // Reuse the same weights across the complete narrow verification window.
+    switch (cols) {
+        case 1: return xve_q5_dispatch<1>(q, w, x, logits, rows);
+        case 2: return xve_q5_dispatch<2>(q, w, x, logits, rows);
+        case 3: return xve_q5_dispatch<3>(q, w, x, logits, rows);
+        case 4: return xve_q5_dispatch<4>(q, w, x, logits, rows);
+        case 5: return xve_q5_dispatch<5>(q, w, x, logits, rows);
+        case 6: return xve_q5_dispatch<6>(q, w, x, logits, rows);
+        case 7: return xve_q5_dispatch<7>(q, w, x, logits, rows);
+        case 8: return xve_q5_dispatch<8>(q, w, x, logits, rows);
+        default: throw std::invalid_argument("SIMD16 Q5_K: expected 1..8 columns");
+    }
+}
 
 void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
 bool native_mmvq_multi_exact() { return g_multi_exact; }

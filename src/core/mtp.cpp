@@ -1871,15 +1871,16 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (!stage_source_R(T, err)) return false;
     // The next verify window's PLE rows are read while the GPU drafts (upstream a36be1db): its first token is tokens[a],
     // the drafts follow; the window's gather_batch takes them when they are its rows.
-    const bool do_ple = ss_ != nullptr && ss_->ple.ready() && ss_->ple.table != nullptr;
-    int32_t ple_prev[2] = {do_ple ? ss_->ple_prev[0] : 0, do_ple ? ss_->ple_prev[1] : 0};
+    const auto* ple_ss = ple_source_ ? ple_source_ : ss_;
+    const bool do_ple = ple_ss != nullptr && ple_ss->ple.ready() && ple_ss->ple.table != nullptr;
+    int32_t ple_prev[2] = {do_ple ? ple_ss->ple_prev[0] : 0, do_ple ? ple_ss->ple_prev[1] : 0};
     auto prefetch_ple = [&](int32_t tok) {
         if (!do_ple || tok < 0) return;
         uint32_t rows16[strata::kernels::PLE_N_HEADS];
-        strata::kernels::ngram_rows(&tok, ple_prev, 1, ss_->ple.consts, rows16);
+        strata::kernels::ngram_rows(&tok, ple_prev, 1, ple_ss->ple.consts, rows16);
         ple_prev[0] = ple_prev[1];
         ple_prev[1] = tok;
-        ss_->ple.table->prefetch_rows(rows16);
+        ple_ss->ple.table->prefetch_rows(rows16);
     };
     // each draft is read once its token reaches the mapped row (written after its probability), not after a stream
     // sync: the next step starts sooner.  Issue #78: the wait reads the event recorded after the launch, not

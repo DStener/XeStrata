@@ -13,6 +13,7 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/xve_q5.hpp"
 #include "strata/platform/memory.hpp"
 
 #include "strata/core/gpu.hpp"
@@ -30,6 +31,7 @@ NativeHead::~NativeHead() {
     if (sk_scale_) strata::gpu::free(sk_scale_);
     if (sk_bits_) strata::gpu::free(sk_bits_);
     if (scratch_) strata::gpu::free(scratch_);
+    if (xve_q5_) strata::gpu::free(xve_q5_);
     if (weights_) strata::gpu::free(weights_);
 }
 
@@ -154,6 +156,18 @@ bool NativeHead::load(const std::string& path, int64_t n_in, int64_t n_out, std:
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
         type_ = type;
+        namespace exp = sycl::ext::oneapi::experimental;
+        if (type == 13 && n_in == 2560 && n_out == 248320 && strata::env_auto("XVE_Q5_HEAD") == 1 &&
+            dev.get_backend() == sycl::backend::ext_oneapi_level_zero &&
+            dev.get_info<exp::info::device::architecture>() == exp::architecture::intel_gpu_bmg_g21) {
+            const size_t packed = (size_t) n_out * 5 * kernels::kXveQ5Words * sizeof(uint32_t);
+            if (gpu::alloc_device(&xve_q5_, packed)) {
+                auto& queue = Runtime::get().compute();
+                kernels::xve_q5_pack(weights_, xve_q5_, (int) n_out, &queue);
+                queue.wait_and_throw();
+                std::fprintf(stderr, "xestrata: lossless SIMD16 Q5_K head, extra %.1f MiB\n", (double) packed / 1048576.0);
+            }
+        }
         if (strata::core::manifest::enabled()) {   // upstream 89f4fa18 (XESTRATA_MANIFEST): what the head holds and where
             namespace mf = strata::core::manifest;
             mf::instance().tensors("head", strata::ggml_type_name((uint32_t) source_type), 1, bytes);

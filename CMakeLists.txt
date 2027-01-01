@@ -13,7 +13,7 @@ set(STRATA_UPSTREAM_COMMIT "a34979fc")
 # version is <upstream>-<revision> everywhere: the version name (the tag, what the engine says) xe<upstream>-<revision>
 # (xe0.1.43.1-1), the packages <upstream>-<revision> (rpm: Version and Release).  Before 2026-10-13 a later release
 # took a fifth number instead (xe0.1.43.1 was 0.1.43's second), which upstream's own 0.1.43.1 then collided with.
-set(XESTRATA_REVISION 4)
+set(XESTRATA_REVISION 5)
 set(XESTRATA_VERSION "${STRATA_UPSTREAM_VERSION}-${XESTRATA_REVISION}")
 set(STRATA_VERSION_NAME "xe${XESTRATA_VERSION}")
 # The packages' version: an upstream pre-release (0.2.0-beta) with "~" for its "-" (0.2.0~beta), which deb and rpm
@@ -917,6 +917,10 @@ if(STRATA_ENABLE_XE)
     add_test(NAME dflash2_parity COMMAND dflash2_parity)
     set_tests_properties(dflash2_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
     # the ring log's rebuild against the original update (GPU, the real pack: dflash2_ring_test PACK)
+    add_executable(split_dflash_test src/core/split_dflash_test.cpp)
+    target_link_libraries(split_dflash_test PRIVATE strata_engine)
+    add_test(NAME split_dflash_test COMMAND split_dflash_test)
+    set_tests_properties(split_dflash_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 90)
     add_executable(dflash2_ring_test src/core/dflash2_ring_test.cpp)
     target_link_libraries(dflash2_ring_test PRIVATE strata_engine)
     add_executable(pinned_shared_test src/core/pinned_shared_test.cpp)

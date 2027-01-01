@@ -5774,6 +5774,46 @@ def check_gpus(sel, found, what="") -> None:
         fail(f"GPU {i}{'' if g is None else ' (' + g['name'] + ')'} {what}cannot be used: {p}", hint)
 
 
+DUAL_B50_ENV = {
+    "XESTRATA_SPLIT_PREFILL_CPU": "1",
+    "XESTRATA_IO_THREADS": "32",
+    "XESTRATA_SPLIT_DFLASH2": "1",
+    "XESTRATA_XVE_Q5_HEAD": "1",
+    "XESTRATA_MMVQ_SLM": "0",
+    "XESTRATA_LM_DIRECT_MMQ": "1",
+    "XESTRATA_LM_EARLY_PIPE": "1",
+    "XESTRATA_STAGER_SLEEP": "0",
+    "XESTRATA_ROUTE_TAIL_SKIP": "0",
+}
+
+
+def dual_b50_defaults(a, found) -> bool:
+    """Apply the measured text profile only when setup would otherwise choose defaults."""
+    if WIN or envvars.get("LAYER_SPLIT") == "off" or ram_gb() < 36 or (os.cpu_count() or 0) < 8:
+        return False
+    if (a.family not in (None, "qwen") or a.model not in (None, "IQ3_XXS")
+            or a.vision not in (None, "no", "none") or a.low_ram != "auto"
+            or any(getattr(a, key, None) is not None for key in (
+                "gpu", "gpus", "context", "kv", "drafting", "ple_io", "layer_split", "tp", "pipeline_windows",
+                "orchestration", "parallel", "resident_budget_gib", "vram_reserve_mib", "rope_scaling", "rope_scale",
+            ))):
+        return False
+    cards = [g for g in found if g["vendor"] == "intel" and g.get("device_id") == 0xE212
+             and g["vram_gb"] >= 15 and gpu_problem(g) is None]
+    if len(cards) != 2:
+        return False
+    a.gpus = ",".join(str(g["index"]) for g in cards)
+    a.layer_split, a.tp, a.pipeline_windows = "26", "off", "0"
+    a.family, a.model = "qwen", "IQ3_XXS"
+    a.context, a.kv = 524288, "i6r"
+    a.rope_scaling, a.rope_scale = "yarn", 2.0
+    a.low_ram, a.vision = "mmap", "none"
+    a.ple_io, a.drafting = "direct", "dflash2"
+    a.vram_reserve_mib, a.parallel = 1280, 1
+    ok("Dual Arc Pro B50 profile: Qwen3.8-Flash-Next IQ3_XXS, 512K, split DFlash2")
+    return True
+
+
 def choose_gpus(a, found) -> list:
     """Which cards this install uses: --gpus (auto or explicit list), else --gpu, else the supported card with the
     most VRAM.  XESTRATA_LAYER_SPLIT=off overrides multi-GPU selection down to the primary card after syntax check."""
@@ -14239,6 +14279,7 @@ def main() -> int:
     # ---- 1. the PC
     step(1, "checking your PC")
     found = gpus()
+    dual_b50 = dual_b50_defaults(a, found)
     # no GPU: the dense Qwen3.5 models that run on the CPU alone ("cpu" in PLAIN_FAMILIES), text only and one request
     # at a time; setup asks for no GPU then (--gpu, --gpus and the other families still need one)
     cpu_fams = [f for f, d in PLAIN_FAMILIES.items() if d.get("cpu")]
@@ -14909,11 +14950,16 @@ def main() -> int:
         if drafting in ("auto", "dflash2"):
             df2_repo = ("RadixArk/Qwen4-35B-A3B-Dflash2" if df2_model_key == "qwen4-35b-a3b"
                         else "incoai/Qwen3.8-Flash-Next-DFlash2")
-            df2_sz = "~0.41 GB packed" if df2_model_key == "qwen4-35b-a3b" else "~0.5 GB packed"
+            df2_sz = "~0.41 GB packed" if df2_model_key == "qwen4-35b-a3b" else "~0.34 GB packed"
             say(f"  The DFlash2 drafter (a second way to guess ahead, {df2_sz}) comes from")
-            say(f"  {df2_repo} (Apache-2.0); it is packed on this PC.")
+            say(f"  {df2_repo} (Apache-2.0).")
             run([sys.executable, str(ROOT / "tools" / "dflash2_fetch.py"), "fetch", "--model", df2_model_key,
-                 "--out", str(df2_dir)], env=env, check=False)
+                 "--out", str(df2_dir)], env=env, check=dual_b50)
+            if dual_b50:
+                sys.path.insert(0, str(ROOT / "tools"))
+                from dflash2_fetch import DRAFTERS, pack_ok
+                if not pack_ok(df2_pack, DRAFTERS[df2_model_key].converted_pin):
+                    fail("Dual Arc Pro B50 requires the verified Q4_0-selector DFlash2 pack.")
             have_pack = df2_pack.exists() or df2_q4_pack.exists()
             if not have_pack:   # offline or a failed check: the MTP layer continues (the install goes on)
                 warn("the DFlash2 drafter is not on this PC (the download did not complete): the MTP layer continues")
@@ -14973,7 +15019,7 @@ def main() -> int:
     elif drafting == "dflash2" and df2_allowed and df2_use.exists():
         args += ["--draft", "dflash2", "--draft-model", str(df2_use)]
         if df2_model_key == "qwen3.8-flash-next":
-            args += ["--spec", "6"]   # Qwen3.8-Flash-Next's narrower window; Qwen4 keeps --spec auto (up to 8)
+            args[args.index("--spec") + 1] = "8" if dual_b50 else "6"
     elif drafting == "auto":
         args += ["--draft", "auto"]
         if block_use is not None and block_use.exists():   # the engine measures block drafter vs MTP at its start
@@ -14999,13 +15045,13 @@ def main() -> int:
     # costs ~13.7 KB of RAM per context token with 8-bit KV (1.7 GB at 128K), 10.6 KB with K8V4, 7.5 KB with 4-bit, so
     # only when it fits.
     kv_ram_gb = 0.0 if ctx == 0 else kv_streaming_ram_gb(ctx, kv)
-    if ctx > 0 and kv_streaming_wanted(model, ctx, kv, ram, family):
+    if not dual_b50 and ctx > 0 and kv_streaming_wanted(model, ctx, kv, ram, family):
         args += ["--kv-resident", "32768"]
         ok(f"KV streaming on: the context's KV cache lives in RAM ({kv_ram_gb:.1f} GB), more experts fit in VRAM")
         if budget is not None and a.resident_budget_gib is None:   # its RAM comes out of the experts' budget
             budget = resident_budget_gib(model, ram, kv_ram_gb, uma=bool(gpu.get("integrated")), family=family)
             ok(f"RAM budget: {budget} GiB (less the KV cache's RAM)")
-    elif ctx >= 65536:   # #620: say why, so a regenerated config without --kv-resident is no surprise
+    elif not dual_b50 and ctx >= 65536:   # #620: say why, so a regenerated config without --kv-resident is no surprise
         ok(f"KV streaming off: it needs ~{kv_ram_gb:.1f} GB of RAM beside the ~{mspec['ram_gb']} GB {model} "
            f"uses, and this PC has {ram:.0f}; the KV cache stays in VRAM (fewer cached experts)")
         # neither RAM nor VRAM holds that KV cache with the experts: the engine stops at start (no expert cache)
@@ -15072,10 +15118,16 @@ def main() -> int:
     if cvec_path is not None and cvec_key is not None:
         append_refusal_cvec_args(args, cvec_path, cvec_key)
     fetch_twindex(data, fam.get("twindex"))
+    if dual_b50:
+        args[args.index("--prefill") + 1] = "1024"
+        args += ["--draft-conf", "0.50", "--suffix-draft", "0", "--adapt-every", "0",
+                 "--vram-reserve-later-mib", "864", "--pool-workers", "7", "--resident-budget-gib", "19"]
     cfg: dict[str, Any] = {"exe": str(eng / EXE), "args": args, "cwd": str(STATE),
                            "tokenizer": str(shards[0]) if is_mix2 else str(pack / "tokenizer"),
                            "model_name": served_name(family, model), "family": family,
                            "log": str(STATE / f"xestrata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port}
+    if dual_b50:
+        cfg["env"] = dict(DUAL_B50_ENV)
     if gpu_chosen or sum(1 for x in found if gpu_problem(x) is None) > 1:
         cfg["gpu_pci"] = gpu["pci"]                    # the engine takes its GPU by PCI address (XESTRATA_GPU_PCI)
     # for serve/autotune.py's choices ("parallel", "replicas", "split_serve"): the model's files and, of them, the
