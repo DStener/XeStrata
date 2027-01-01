@@ -904,7 +904,7 @@ HF = hf("ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF")
 # KV bytes per context token and attention layer: rotated 6-bit 784 (the default), rotated 4.75-bit k5v4 608
 # (K 5-bit + V 4-bit, g=32 hierarchical scales, Adaptive 2-Mode codebook), rotated 4-bit 528, 8-bit 1056,
 # rotated Q4_0 576, hybrid K8V4 (8-bit K, 4-bit V) 816, 16-bit 2112 (8K and less, and --kv fp16)
-KV_CELL_BYTES = {"i6r": 784, "k5v4": 608, "i4r": 528, "q4_0": 576, "k8v4": 816, "fp16": 2112}
+KV_CELL_BYTES = {"turboquant": 472, "fp16": 2112}
 PY_PACKAGES = ["numpy", "jinja2", "regex", "pyyaml", "tqdm", "requests", "pillow", "psutil"]
 REQUIREMENTS = ROOT / "requirements.txt"   # the same packages and their dependencies, pinned (upstream #214)
 # the build helpers, installed into .venv only when an engine or image-encoder build finds none (upstream a24253783)
@@ -5775,6 +5775,7 @@ def check_gpus(sel, found, what="") -> None:
 
 
 DUAL_B50_ENV = {
+    "XESTRATA_AUX_CPUS": "auto",
     "XESTRATA_SPLIT_PREFILL_CPU": "1",
     "XESTRATA_IO_THREADS": "32",
     # Leave room for the file-backed experts and 6 GiB for other allocations.
@@ -5809,7 +5810,7 @@ def dual_b50_defaults(a, found) -> bool:
     a.gpus = ",".join(str(g["index"]) for g in cards)
     a.layer_split, a.tp, a.pipeline_windows = "26", "off", "0"
     a.family, a.model = "qwen", "IQ3_XXS"
-    a.context, a.kv = 524288, "i6r"
+    a.context, a.kv = 524288, "turboquant"
     a.rope_scaling, a.rope_scale = "yarn", 2.0
     a.low_ram, a.vision, a.loop = "mmap", "none", "off"
     a.ple_io, a.drafting = "direct", "dflash2"
@@ -7329,8 +7330,9 @@ def _inspect_gguf_schema2(shards: list[Path]) -> dict[str, Any] | None:
         k_dim = max(k_dim) if k_dim else 0
     if isinstance(n_kv, (int, float)) and isinstance(k_dim, (int, float)) and n_kv > 0 and k_dim > 0:
         fp16_cell = int(2 * int(n_kv) * int(k_dim) * 2)
-        cell_bytes = {"fp16": fp16_cell, "int8": fp16_cell // 2, "i6r": (fp16_cell * 3) // 8,
-                      "q4_0": fp16_cell // 4, "i4r": fp16_cell // 4, "k8v4": (fp16_cell * 3) // 8}
+        cell_bytes = {"fp16": fp16_cell}
+        if k_dim == 256:
+            cell_bytes["turboquant"] = int(n_kv) * 236
     else:
         cell_bytes = dict(autotune.KV_CELL_BYTES)
     n_layers = max(list(layer_dense) + list(layer_experts) + [n_blk - 1, -1]) + 1
@@ -10200,9 +10202,7 @@ def choices_from_config(cfg_path: Path) -> dict:
     return {"family": family, "model": model if family == CUSTOM or model in FAMILIES[family].get("models", MODELS)
             else None,
             "context": (0 if ctx == "auto" else int(ctx)) if (ctx := val("--max-context")) else None,
-            "kv": (val("--kv") if val("--kv") in ("i6r", "k5v4", "i4r", "fp16", "int8", "q4_0", "k8v4",
-                                                  "tcq4", "tcq5")
-                   else None),
+            "kv": (val("--kv") if val("--kv") in ("turboquant", "fp16") else None),
             "vision": ("gpu" if vis.get("gpu") else "cpu") if isinstance(vis, dict) else "none",
             "vision_detail": (vis.get("detail") if isinstance(vis, dict) and vis.get("detail") in VISION_DETAIL_TIERS
                               else None),
@@ -11981,7 +11981,7 @@ def plain_kv_host_gb(fam: dict, ctx: int, kv: str) -> float:
     FP16 across the attention layers), scaled by the --kv format.  An estimate (the engine's figure is per layer and
     head, and counts the MTP layer's)."""
     factor = {
-        "fp16": 1.0, "int8": 0.52, "q4_0": 0.28, "k8v4": 0.40, "i6r": 0.38, "k5v4": 0.30, "i4r": 0.26,
+        "turboquant": 100 / 512, "fp16": 1.0,
     }.get(kv, 1.0)
     return ctx * fam.get("kv_bytes", 0) * factor / 1e9
 
@@ -12082,20 +12082,14 @@ def plain_rope_extend(family: str, fam: dict) -> bool:
 
 
 def plain_kv_takes(family: str) -> tuple:
-    """The KV cache precisions a plain family's engine path takes (--kv), FP16 the default: the Hadamard-rotated Q4_0
-    and trellis-coded forms for heads of 256; MLA/DSA caches in FP16 only.  A model of the user's own
-    files: by its architecture, as the family of that architecture."""
+    """Native storage for incompatible heads, TurboQuant for supported 256-wide heads."""
     arch = FAMILIES.get(family, {}).get("arch") if family == CUSTOM else None
     fam = FAMILIES.get(family, {})
     if family in ("glm53", "gigachat4") or arch in ("glm5-next", "glm5next", "gigachat4"):
         return ("fp16",)
-    # Inkling-2-Mini / Usuzumi / ERNIE-5.5: the engine takes no rotated midrise i6r/i4r for them (native formats only)
-    native = (family.startswith("inkling") or fam.get("usuzumi") or fam.get("ernie55")
-              or arch in ("inkling2_loop", "ernie5_5_moe"))
-    if family == "llmjp" or arch == "qwen3moe":
-        return ("fp16", "int8") if native else ("i6r", "i4r", "k5v4", "fp16", "int8")
-    base = ("fp16", "int8", "q4_0", "k8v4", "tcq4", "tcq5")
-    return base if native else ("i6r", "i4r", "k5v4") + base
+    if family == "llmjp" or arch == "qwen3moe" or family.startswith("inkling") or fam.get("usuzumi") or fam.get("ernie55"):
+        return ("fp16",)
+    return ("turboquant", "fp16")
 
 
 def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, found: list, gpu_chosen: bool,
@@ -12234,8 +12228,8 @@ def setup_plain(a, family: str, fam: dict, gpu: dict, chosen: list, sel: list, f
                                            CONF / f"xestrata-{tag.lower()}.json")
         warn_vision_vram(vision, vis_budget["max_tokens"], vis_budget["detail"], gpu)
     kv_takes = plain_kv_takes(family)
-    kv_fmt = a.kv if (a.kv and a.kv in kv_takes) else ("i6r" if "i6r" in kv_takes else "fp16")
-    streaming = not on_cpu and ctx > 0 and plain_kv_streaming_wanted(fam, d, ctx, ram, kv_fmt, gpu_gb)
+    kv_fmt = a.kv if (a.kv and a.kv in kv_takes) else kv_takes[0]
+    streaming = kv_fmt != "turboquant" and not on_cpu and ctx > 0 and plain_kv_streaming_wanted(fam, d, ctx, ram, kv_fmt, gpu_gb)
     if streaming:
         ok(f"KV streaming (auto): the last {PLAIN_KV_RESIDENT // 1024}K cells a layer stay in VRAM, the rest in RAM "
            f"(~{plain_kv_host_gb(fam, ctx, kv_fmt):.1f} GB), so the long context fits and more experts stay on the GPU")
@@ -12773,18 +12767,9 @@ OPTIONS = [
                      ["xhigh", "Extra high: very dense text and large diagrams (up to 8,192 on GPU, 1,024 on CPU)"]],
             default="", when=["vision", "vision!=no"]),
     _option("kv", "KV cache precision (the model's memory of the conversation)",
-            "KV cache precision: i6r (default, rotated 6-bit), k5v4 (rotated 4.75-bit: K 5-bit + V 4-bit, adaptive "
-            "codebook, between i6r and i4r), i4r (rotated 4-bit, less VRAM), int8, q4_0 (half the memory, a little "
-            "less precise), k8v4 (8-bit keys and 4-bit values) or fp16 (16-bit). A model that cannot take i6r/i4r "
-            "falls back to int8 or its native format unless one is named",
-            choices=[["i6r", "Rotated 6-bit (recommended, the default)"],
-                     ["i4r", "Rotated 4-bit: less VRAM, a little less precise on long documents"],
-                     ["k5v4", "Rotated 4.75-bit (K 5-bit + V 4-bit, adaptive codebook): 4.75 bpw between i6r and i4r"],
-                     ["int8", "8-bit"],
-                     ["q4_0", "4-bit: half the memory, a little less precise on long documents"],
-                     ["k8v4", "8-bit keys and 4-bit values: about three quarters of the memory"],
-                     ["fp16", "16-bit: twice the memory of 8-bit"]],
-            default="i6r", when=["kv"], question="KV cache?"),
+            "TurboQuant with block QJL for Qwen. Incompatible plain heads use native storage.",
+            choices=[["turboquant", "TurboQuant"], ["fp16", "Native storage (plain models)"]],
+            default="turboquant", when=["kv"], question="KV cache?"),
     _option("rope-scaling", "RoPE extension: a context past the model's trained 262,144 positions rescales its rotary "
             "angles",
             "the RoPE extension for a context past the model's trained 262144: linear (position interpolation) or "
@@ -13415,14 +13400,14 @@ def describe() -> dict:
                          # the unified add-on options shown for this family (--qsa / --loop / --loop-passes)
                          "qsa_addon": bool(fam.get("qsa_addon")),
                          "loop_addon": bool(fam.get("loop_addon")),
-                         # the precisions --kv takes; a plain family's are not asked, i6r (or FP16) unless one is given
+                         # KV options for the launcher and CLI
                          "kv_takes": ([] if fam.get("image_only")
                                       else list(plain_kv_takes(f)) if fam.get("plain")
-                                      else ["i6r", "i4r", "k5v4", "int8", "q4_0", "k8v4", "fp16"]),
+                                      else ["turboquant"]),
                          # the options whose choices are the family's own: NAME -> its choices and its default
                          "options": ({"kv": {"choices": list(plain_kv_takes(f)),
-                                             "default": "i6r" if "i6r" in plain_kv_takes(f) else "fp16"}}
-                                     if fam.get("plain") else {}),
+                                             "default": plain_kv_takes(f)[0]}}
+                                     if fam.get("plain") else {"kv": {"choices": ["turboquant"], "default": "turboquant"}}),
                          "contexts": ([] if fam.get("image_only") else
                                       ([0] if on_gpu else []) + [c for c in CONTEXTS if c <= max_ctx]),
                          "models": models})
@@ -14652,20 +14637,10 @@ def main() -> int:
                   else "as requested")
         ok(f"rope scaling: {scaling}, factor {rope_scale:g} ({origin})")
     ok("context: auto (grows in VRAM up to 256K)" if ctx == 0 else f"context: {ctx} tokens")
-    # the KV cache (the model's memory of the conversation): rotated 6-bit (i6r) by default, rotated 4-bit (i4r) on
-    # tight VRAM (the engine picks it), or int8 / q4_0 / k8v4 / fp16 as named.  A model that cannot take i6r/i4r falls
-    # back to int8 or its native format in the engine unless one is named here.
-    kv_choice = a.kv
-    if (ctx == 0 or ctx > 8192) and kv_choice is None and not a.yes:
-        kv_choice = ask_option("kv", a.yes)
-    kv = kv_choice or "i6r"   # estimate with i6r; without --kv the engine can still pick i4r on tight VRAM
-    if kv_choice is None:
-        ok("KV cache: automatic (normally rotated 6-bit)")
-    else:
-        ok("KV cache: " + {"i6r": "rotated 6-bit", "i4r": "rotated 4-bit",
-                           "k5v4": "rotated 4.75-bit (K 5-bit, V 4-bit)",
-                           "int8": "8-bit", "q4_0": "4-bit (Hadamard-rotated)", "k8v4": "8-bit keys, 4-bit values",
-                           "fp16": "16-bit"}.get(kv, kv))
+    if a.kv and a.kv != "turboquant":
+        warn(f"Migrating --kv {a.kv} to turboquant")
+    kv_choice = kv = "turboquant"
+    ok("KV cache: TurboQuant-MSE 3-bit")
     if mspec.get("vision", fam.get("vision")) is False:     # a size without images
         vision = "none"
         if a.vision not in (None, "no", "none"):

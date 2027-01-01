@@ -48,12 +48,13 @@ inline constexpr bool kv_i4r_hd_ok(int64_t head_dim) {
 }
 
 /// Code widths supported by the rotated low-bit format: 4 (i4r), 5 (k5v4: K 5-bit, V 4-bit) or 6 (i6r).
-inline constexpr bool kv_i4r_bits_ok(int bits) { return bits == 4 || bits == 5 || bits == 6; }
+inline constexpr bool kv_i4r_bits_ok(int bits) { return bits == 3; }
 
 /// Bytes per cell and KV head for one plane (K or V): at 4/6 bits packed codes + f16 scale + 2 B padding; at 5 bits
 /// (k5v4) the K plane is HD/2 + HD/8 + 8 B (low nibbles, 1-bit MSB plane, 8 B header) and the V plane HD/2 + 8 B
 /// (4-bit codes and 8 B header).
 inline constexpr uint64_t kv_i4r_plane_bytes_per_head(int head_dim, int bits, bool is_v) {
+    if (bits == 3 && head_dim == 256 && !is_v) return 136;  // MSE + QJL signs and scale
     if (bits == 5)
         return (uint64_t) head_dim / 2 + (is_v ? 8u : (uint64_t) head_dim / 8 + 8u);
     return (uint64_t) head_dim * (uint64_t) bits / 8 + 4;
@@ -134,17 +135,6 @@ void kv_gather_i4r_step(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, co
 /// (used after snapshot restore so sink buffers never hold stale rows from a previous conversation).
 void kv_i4r_refresh_sink(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, const int32_t* page_table,
                          int64_t upto, const QsaShapes& s, uint16_t* k_sink, uint16_t* v_sink, void* stream);
-
-/// Unpack `n_rows` rotated i4r/i6r K and V rows (HD=256) once into temporary INT8 KV pools (exact odd codes 2*c+1
-/// with 0.5 * f16_scale replicated across the 4 groups of 64) so prompt sparse attention avoids repeated bit-unpacking.
-void kv_i4r_unpack_int8(const uint8_t* k_i4r, const uint8_t* v_i4r, int bits, int64_t n_rows, int head_dim,
-                        int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, void* stream);
-
-/// Repack `n_rows` (multiple of 4) rotated 4-bit i4r K and V rows (HD=256) into compact Xe2 s4 DPAS pools:
-/// `k_s4` [n_rows, 128 B] (raw two's-complement s4 nibbles), `v_s4_blk4` [n_rows/4, 256] uint16 (4 cells/word VNNI),
-/// and 1-per-row FP16 scales `k_scale` / `v_scale` [n_rows] (exact value = scale * (s4 + 0.5)).
-void kv_i4r_repack_s4(const uint8_t* k_i4r, const uint8_t* v_i4r, int64_t n_rows, int head_dim, uint8_t* k_s4,
-                      uint16_t* v_s4_blk4, uint16_t* k_scale, uint16_t* v_scale, void* stream);
 
 /// Single-pass fused Q/K RMSNorm + NeoX RoPE + signed Sylvester FWHT + i4r/i6r KV quantization store (F3, W0-2).
 /// Promotes Q/K/V inputs to FP32 immediately on load and executes RMSNorm, RoPE, FWHT, and 16-candidate MSE KV

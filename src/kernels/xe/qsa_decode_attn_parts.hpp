@@ -506,8 +506,6 @@ sycl::event launch_chunk(sycl::queue& queue, const float* q_all, const QsaAttnPo
             }
             // the codebook's values over 256 (a code's value is it times the row's scale): a value read from local
             // memory, not a gather from the constant table, in the loops below (the barrier after srow orders it)
-            if constexpr (KV_MODE == 4)
-                for (int i = t; i < 256; i += THREADS) stab[i] = (float) tcq::code_of(cp.bits, i) * (1.0f / 256.0f);
             const float* tab = KV_MODE == 4 ? &stab[0] : nullptr;
             // the cells below `coded` are trellis-coded, the rest still in the ring (kv_tcq.hpp); V's rows follow K's
             const int coded =
@@ -905,9 +903,6 @@ sycl::event launch_chunk_mq(sycl::queue& queue, const float* q_all, const QsaAtt
                 const int lane = (int) sg.get_local_linear_id(), warp = (int) sg.get_group_linear_id();
                 const int slot = kvh * n_slots + first;
                 if (t < QB) snall[t] = t < q_here ? step_all[(z0 + (size_t) t) * kStepCount + kStepNKv] : 0;
-                if constexpr (KV_MODE == 4)
-                    for (int i = t; i < 256; i += THREADS)
-                        stab[i] = (float) tcq::code_of(cp.bits, i) * (1.0f / 256.0f);
                 if (t < QH) { srm[t] = -FLT_MAX; srl[t] = 0.0f; }
                 if (t < QHP) salpha[t] = 0.0f;
                 sycl::group_barrier(grp);
@@ -1814,9 +1809,6 @@ struct ChunkMqNvKernel {
         const int dim0 = warp * D_WARP;
         const int slot = kvh * n_slots + first;
         if (t < QB) snall[t] = t < q_here ? step_all[(z0 + (size_t) t) * kStepCount + kStepNKv] : 0;
-        if constexpr (KV_MODE == 4)
-            for (int i = t; i < 256; i += THREADS)
-                stab[i] = (float) tcq::code_of(pools.tc_bits, i) * (1.0f / 256.0f);
         if (t < QHM) {
             srm[t] = -FLT_MAX;
             srl[t] = 0.0f;

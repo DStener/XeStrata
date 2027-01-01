@@ -5783,7 +5783,7 @@ bool batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const 
                            void* scratch = nullptr, size_t scratch_bytes = 0,
                            const QsaAttnEpilogue* epilogue = nullptr) {
     if (n_q <= 0) return true;
-    if (pools.k_i4r != nullptr && pools.i4r_bits == 5) return false;
+    if (pools.k_i4r != nullptr && (pools.i4r_bits == 3 || pools.i4r_bits == 5)) return false;
     // the matrix engines and the work-group's local memory (26 KiB, 34 KiB with Q4_0 K and V); without them the
     // caller keeps the FP32 kernel
     auto& queue = core::Runtime::get().stream(stream);
@@ -6056,6 +6056,24 @@ bool flash_attn_select(const float* q, const QsaAttnPools& pools, const int32_t*
     }();
     if (!select_on) return false;
     if (pools.k_i4r != nullptr && (pools.k_sink != nullptr || pools.v_sink != nullptr)) return false;
+    if (pools.k_i4r && pools.i4r_bits == 3) {
+        if (s.n_head == 12 * s.n_head_kv && s.head_dim == 256 && pools.v_i4r && pools.page_table &&
+            ids && steps && cap > 0 && strata::env_auto("PROMPT_ATTN_ESIMD") != 0) {
+            auto& queue = core::Runtime::get().stream(stream);
+            sycl::event e;
+            if (!xe::prompt_attn_esimd(queue, q, pools, ids, steps, cap, s.n_head_kv, s.page_size, attn, n_q, e))
+                return false;
+            if (!stream) core::Runtime::get().wait(e, "turboquant_g12");
+            return true;
+        }
+        if (s.n_head == 4 * s.n_head_kv)
+            return sel::batch_gqa_xmx<4, 4>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
+        if (s.n_head == 6 * s.n_head_kv)
+            return sel::batch_gqa_xmx<6, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
+        if (s.n_head == 8 * s.n_head_kv)
+            return sel::batch_gqa_xmx<8, 2>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream);
+        return false;
+    }
     if (s.n_head == 4 * s.n_head_kv)
         return sel::batch_gqa_xmx<4, 4>(q, pools, ids, steps, cap, s, attn, n_q, scratch, scratch_bytes, stream,
                                         epilogue) ||

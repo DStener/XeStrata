@@ -212,7 +212,7 @@ void qsa_set_kv_q4(bool enabled) { g_kv_q4 = enabled; }
 bool qsa_kv_q4() { return g_kv_q4; }
 void qsa_set_kv_hybrid(bool enabled) { g_kv_hybrid = enabled; }
 bool qsa_kv_hybrid() { return g_kv_hybrid; }
-void qsa_set_kv_i4r(int bits) { g_kv_i4r = (bits == 4 || bits == 5 || bits == 6) ? bits : 0; }
+void qsa_set_kv_i4r(int bits) { g_kv_i4r = strata::kernels::kv_i4r_bits_ok(bits) ? bits : 0; }
 int qsa_kv_i4r() { return g_kv_i4r; }
 uint64_t gdn_buffers_bytes(const ModelGeometry& g) {    const int64_t C = g.ssm_conv_channels;    const int64_t V = g.ssm_value_dim;    const uint64_t parts[] = {        q8k_bytes(g.n_embd),
 // x_q8k

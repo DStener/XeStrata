@@ -313,7 +313,7 @@ struct Options {
     int ple_inflight = 256;   // slots for the reads queued to DirectFile's threads: more than they are (io_threads)
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
-    std::string kv = "i6r";            ///< KV storage: rotated midrise 6-bit (default), i4r on tight VRAM, fp16/int8/…
+    std::string kv = "turboquant";
     bool kv_given = false;             ///< --kv was passed explicitly on CLI
     int64_t kv_resident = -1;          ///< KV streaming: -1 auto, 0 off (all in VRAM), >0 resident cells per QSA layer
     int kv_grow = -1;                  ///< the elastic K/V (--kv-grow 1, --no-kv-grow 0, STRATA_KV_GROW; -1: by the device)
@@ -728,15 +728,7 @@ void usage() {
                  "  --ple-inflight N     outstanding SSD reads (default 256)\n"
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
                  "  --ple-sync-submit    A/B arm: submit table reads on the token thread (default: an I/O thread)\n"
-                 "  --kv i6r|k5v4|i4r     KV storage: rotated low-bit K/V (i6r 6-bit midrise 196 B/head, k5v4\n"
-                 "                       asymmetric K 5-bit + V 4-bit with g=32 hierarchical scales and Adaptive\n"
-                 "                       2-Mode MidRise/Gauss codebook 304 B/head = 4.75 bpw, i4r 4-bit 132 B/head;\n"
-                 "                       vs int8's 264); default i6r, tight VRAM picks i4r\n"
-                 "  --kv fp16|int8       16-bit, or int8 codes + fp16 scale per 64 values (264 B/head)\n"
-                 "  --kv q4_0            4-bit K/V after a Hadamard rotation (PR #21): half of int8's memory,\n"
-                 "                       slightly lower precision (see Strata's bench/results/2026-09-27-kv-q4)\n"
-                 "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
-                 "                       i4r/i6r stream with --kv-resident too\n"
+                 "  --kv turboquant       TurboQuant 3-bit + block QJL (K 136 B, V 100 B per 256 values)\n"
                  "  --kv-resident N|auto|off  KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. auto (default):\n"
                  "                       32768 from 64K up when RAM holds the host copy beside the experts; off / 0:\n"
@@ -4204,21 +4196,16 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "xestrata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
     }
-    if (o.kv == "q4") o.kv = "q4_0";
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "i4r" && o.kv != "k5v4" &&
-        o.kv != "i6r") {
-        std::fprintf(stderr, "xestrata generate: --kv must be fp16, int8, q4_0, k8v4, i4r, k5v4 or i6r\n");
-        return 2;
+    if (o.kv != "turboquant") {
+        if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4" && o.kv != "q4_0" &&
+            o.kv != "k8v4" && o.kv != "i4r" && o.kv != "k5v4" && o.kv != "i6r") {
+            std::fprintf(stderr, "xestrata generate: --kv must be turboquant\n");
+            return 2;
+        }
+        std::fprintf(stderr, "xestrata generate: migrating legacy --kv %s to turboquant\n", o.kv.c_str());
+        o.kv = "turboquant";
     }
-    strata::core::qsa_set_kv_int8(o.kv == "int8");
-    strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
-    // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses (upstream 270650e).  Opt-in:
-    // upstream measured the first token's KL to FP16 K/V better on an NVFP4 pack (0.0066 -> 0.0051), worse on
-    // IQ2_XS (0.0022 -> 0.0054)
-    const char* kv_rot = strata::env_get("KV_ROT");
-    strata::core::qsa_set_kv_int8_rotate(kv_rot != nullptr && kv_rot[0] == '1');
-    strata::core::qsa_set_kv_hybrid(o.kv == "k8v4");   // K8V4: INT8 K + rotated Q4_0 V (upstream 2aa8f72)
-    strata::core::qsa_set_kv_i4r(o.kv == "i4r" ? 4 : o.kv == "k5v4" ? 5 : o.kv == "i6r" ? 6 : 0);
+    strata::core::qsa_set_kv_i4r(3);
     if (o.kv_vram <= 0) {
         if (const char* e = strata::env_get("KV_VRAM")) {
             const long long v = std::strtoll(e, nullptr, 10);
@@ -4609,21 +4596,6 @@ int main(int argc, char** argv) {
                 o.vram_reserve_mib =
                     (int) (strata::core::vram_room(total_b, /*parts*/ 1,
                                                    (uint64_t) Options::kVramReserveFloorMib << 20) >> 20);
-            // Tight VRAM profile (#18): when VRAM is tight (<= 13 GiB class) and --kv was not explicitly chosen at
-            // long context (>= 32K, no KV streaming), switch to rotated 4-bit K/V so the expert cache keeps headroom.
-            if (!o.kv_given && vram_profile.prefer_compressed_kv && (auto_max_context || o.max_context >= 32768) &&
-                o.kv_resident <= 0 && o.kv == "i6r") {
-                o.kv = "i4r";
-                strata::core::qsa_set_kv_int8(false);
-                strata::core::qsa_set_kv_q4(false);
-                strata::core::qsa_set_kv_hybrid(false);
-                strata::core::qsa_set_kv_i4r(4);
-                std::fprintf(stderr,
-                             "xestrata generate: tight VRAM profile (%.1f GiB): selecting --kv i4r at --max-context "
-                             "%s to preserve expert cache headroom (--kv i6r or XESTRATA_TIGHT_VRAM=0 overrides)\n",
-                             static_cast<double>(total_b) / 1073741824.0,
-                             auto_max_context ? "auto" : std::to_string(o.max_context).c_str());
-            }
             std::fprintf(stderr, "xestrata generate: %llu MiB of VRAM free at the start%s\n",
                          (unsigned long long) (start_free_b >> 20),
                          o.vram_free_mib >= 0 ? (" (the cache counts at most " + std::to_string(o.vram_free_mib) +
@@ -5857,16 +5829,8 @@ int main(int argc, char** argv) {
                 ? ((uint64_t) std::max(0, o.vram_reserve_mib) << 20)
                 : ((uint64_t) std::min(std::max(192, o.vram_reserve_mib), 192) << 20);
         auto kv_cell_per_head = [&]() -> uint64_t {
-            const uint64_t hd = (uint64_t) g.head_dim;
-            const int i4_bits = o.kv == "i4r" ? 4 : o.kv == "k5v4" ? 5 : 6;
-            return (o.kv == "i4r" || o.kv == "i6r" || o.kv == "k5v4")
-                       ? strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, i4_bits, false) +
-                             strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, i4_bits, true)
-                   : o.kv == "q4_0" ? 2 * (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
-                   : o.kv == "k8v4" ? hd + (hd / strata::kernels::KV_Q8_GROUP) * 2 +
-                                          (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
-                   : o.kv == "int8" ? 2 * (hd + (hd / strata::kernels::KV_Q8_GROUP) * 2)
-                                    : 4 * hd;
+            return strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, 3, false) +
+                    strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, 3, true);
         };
         auto mix_budget_fn = [&](const strata::core::WeightTable& cur_wt, uint64_t fixed_used,
                                  uint64_t all_experts_bytes) -> uint64_t {
@@ -6497,17 +6461,8 @@ int main(int argc, char** argv) {
                 o.kv_resident = 0;
             } else {
                 const int64_t layers = g.n_qsa_layers() + (!o.mtp.empty() ? 1 : 0);
-                const uint64_t hd = (uint64_t) g.head_dim;
-                const int i4_bits = o.kv == "i4r" ? 4 : o.kv == "k5v4" ? 5 : 6;
-                const uint64_t cell_per_head =
-                    (o.kv == "i4r" || o.kv == "i6r" || o.kv == "k5v4")
-                        ? strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, i4_bits, false) +
-                              strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, i4_bits, true)
-                    : o.kv == "q4_0" ? 2 * (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
-                    : o.kv == "k8v4" ? hd + (hd / strata::kernels::KV_Q8_GROUP) * 2 +
-                                           (uint64_t) strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
-                    : o.kv == "int8" ? 2 * (hd + (hd / strata::kernels::KV_Q8_GROUP) * 2)
-                                     : 4 * hd;
+                const uint64_t cell_per_head = strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, 3, false) +
+                    strata::kernels::kv_i4r_plane_bytes_per_head((int) g.head_dim, 3, true);
                 const uint64_t kv_host =
                     (uint64_t) layers * (uint64_t) o.max_context * (uint64_t) g.n_head_kv * cell_per_head;
                 const auto& lay = strata::kernels::cpu::expert_layout();

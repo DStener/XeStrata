@@ -8,6 +8,7 @@
 // after radiance's abi/rad_kv_i4r.h, with the k5v4 format from kusuriya-labs/shelf (MIT).
 #pragma once
 
+#include "turboquant.hpp"
 #include "strata/kernels/kv_i4r.hpp"
 #include "strata/kernels/f16_gpu.hpp"
 
@@ -107,112 +108,22 @@ inline float row_half_scale(const uint8_t* r, int head_dim, int bits) {
     return 0.5f * row_scale(r, head_dim, bits);
 }
 
-/// Decode one element `d` of an i4r / i6r / k5v4 row `r` in the rotated basis.
-/// i4r/i6r: (c + 0.5) * scale.  k5v4: codebook level(mode, u) * s_g, with s_g = f16(hdr[0..14]) * r_g / 63 for
-/// group g = d >> 5; `is_v` selects the 4-bit V plane (its own header offset and 4-bit codebooks).
-inline float value(const uint8_t* r, int head_dim, int bits, int d, bool is_v = false) {
-    if (bits == 5) {
-        const int hdr_off = kv_i4r_k5v4_hdr_offset(head_dim, is_v);
-        const uint64_t hdr = *reinterpret_cast<const uint64_t*>(r + hdr_off);
-        const int mode = (int) ((hdr >> 15) & 1u);
-        const float s_vec = f16_gpu::f32_from_f16((uint16_t) (hdr & 0x7FFFu));
-        const uint32_t r_g = (uint32_t) ((hdr >> (16 + 6 * (d >> 5))) & 63u);
-        const float s_g = s_vec * ((float) r_g * (1.0f / 63.0f));
-        uint32_t u = ((uint32_t) r[d >> 1] >> ((d & 1) * 4)) & 15u;
-        if (!is_v) u |= (((uint32_t) r[head_dim / 2 + (d >> 3)] >> (d & 7)) & 1u) << 4;
-        return k5v4_level(is_v ? 4 : 5, mode, (int) u) * s_g;
-    }
-    const float sc = row_scale(r, head_dim, bits);
-    uint32_t u = ((uint32_t) r[d >> 1] >> ((d & 1) * 4)) & 15u;
-    if (bits == 6) {
-        const uint8_t* hi = r + head_dim / 2;
-        u |= (((uint32_t) hi[hi_byte(d)] >> hi_shift(d)) & 3u) << 4;
-        return ((float) (u ^ 32u) - 31.5f) * sc;
-    }
-    return ((float) (u ^ 8u) - 7.5f) * sc;
+// TurboQuant-MSE in the rotated basis. Only 256-wide keys carry a residual.
+inline float value(const uint8_t* r, int head_dim, int, int d, bool is_v = false) {
+    unsigned c = 0;
+    for (int b = 0; b < 3; ++b)
+        c |= ((r[b * (head_dim / 8) + d / 8] >> (d & 7)) & 1u) << b;
+    float v = *reinterpret_cast<const float*>(r + 3 * (head_dim / 8)) * tq3::centroid(c);
+    if (!is_v && head_dim == 256)
+        v += *reinterpret_cast<const float*>(r + 132) * tq3::qjl_sum(r[100 + d / 8], d & 7);
+    return v;
 }
 
-/// Decode N consecutive elements [dd, dd + N) (N == 4 or N == 8, dd a multiple of N) from row `r`.
-/// Uses one aligned dword/halfword load for the low nibbles and (at 6 bits) one aligned dword load for the high pairs.
 template<int N>
 inline void values(const uint8_t* r, int head_dim, int bits, int dd, float* out, bool is_v = false) {
-    static_assert(N == 4 || N == 8, "values<N> expects N == 4 or N == 8");
-    if (bits == 5) {
-        const int hdr_off = kv_i4r_k5v4_hdr_offset(head_dim, is_v);
-        const uint64_t hdr = *reinterpret_cast<const uint64_t*>(r + hdr_off);
-        const int mode = (int) ((hdr >> 15) & 1u);
-        const float s_vec = f16_gpu::f32_from_f16((uint16_t) (hdr & 0x7FFFu));
-        const uint32_t r_g = (uint32_t) ((hdr >> (16 + 6 * (dd >> 5))) & 63u);
-        const float s_g = s_vec * ((float) r_g * (1.0f / 63.0f));
-        const int cb = is_v ? 4 : 5;
-        if constexpr (N == 8) {
-            const uint32_t lw = *reinterpret_cast<const uint32_t*>(r + (dd >> 1));
-            uint32_t msb = 0u;
-            if (!is_v) msb = (uint32_t) r[head_dim / 2 + (dd >> 3)];
+    static_assert(N == 4 || N == 8);
 #pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                uint32_t u = (lw >> (4 * e)) & 15u;
-                if (!is_v) u |= ((msb >> e) & 1u) << 4;
-                out[e] = k5v4_level(cb, mode, (int) u) * s_g;
-            }
-        } else {
-            const uint32_t lw = (uint32_t) *reinterpret_cast<const uint16_t*>(r + (dd >> 1));
-            uint32_t msb = 0u;
-            if (!is_v) msb = ((uint32_t) r[head_dim / 2 + (dd >> 3)] >> (dd & 7)) & 15u;
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                uint32_t u = (lw >> (4 * e)) & 15u;
-                if (!is_v) u |= ((msb >> e) & 1u) << 4;
-                out[e] = k5v4_level(cb, mode, (int) u) * s_g;
-            }
-        }
-        return;
-    }
-    const float sc = row_scale(r, head_dim, bits);
-    if constexpr (N == 8) {
-        const uint32_t lw = *reinterpret_cast<const uint32_t*>(r + (dd >> 1));
-        if (bits == 6) {
-            uint32_t hw = *reinterpret_cast<const uint32_t*>(r + head_dim / 2 + (int64_t) 4 * (dd >> 4));
-            if ((dd & 8) != 0) hw >>= 4;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint32_t lo0 = (lw >> (8 * k)) & 15u;
-                const uint32_t lo1 = (lw >> (8 * k + 4)) & 15u;
-                const uint32_t h0 = (hw >> (8 * k)) & 3u;
-                const uint32_t h1 = (hw >> (8 * k + 2)) & 3u;
-                out[(size_t) k * 2] = ((float) ((lo0 | (h0 << 4)) ^ 32u) - 31.5f) * sc;
-                out[(size_t) k * 2 + 1] = ((float) ((lo1 | (h1 << 4)) ^ 32u) - 31.5f) * sc;
-            }
-        } else {
-#pragma unroll
-            for (int e = 0; e < 8; ++e) {
-                const uint32_t u = (lw >> (4 * e)) & 15u;
-                out[e] = ((float) (u ^ 8u) - 7.5f) * sc;
-            }
-        }
-    } else {
-        const uint32_t lw = (uint32_t) *reinterpret_cast<const uint16_t*>(r + (dd >> 1));
-        if (bits == 6) {
-            uint32_t hw = *reinterpret_cast<const uint32_t*>(r + head_dim / 2 + (int64_t) 4 * (dd >> 4));
-            if ((dd & 8) != 0) hw >>= 4;
-            if ((dd & 4) != 0) hw >>= 16;
-#pragma unroll
-            for (int k = 0; k < 2; ++k) {
-                const uint32_t lo0 = (lw >> (8 * k)) & 15u;
-                const uint32_t lo1 = (lw >> (8 * k + 4)) & 15u;
-                const uint32_t h0 = (hw >> (8 * k)) & 3u;
-                const uint32_t h1 = (hw >> (8 * k + 2)) & 3u;
-                out[(size_t) k * 2] = ((float) ((lo0 | (h0 << 4)) ^ 32u) - 31.5f) * sc;
-                out[(size_t) k * 2 + 1] = ((float) ((lo1 | (h1 << 4)) ^ 32u) - 31.5f) * sc;
-            }
-        } else {
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const uint32_t u = (lw >> (4 * e)) & 15u;
-                out[e] = ((float) (u ^ 8u) - 7.5f) * sc;
-            }
-        }
-    }
+    for (int i = 0; i < N; ++i) out[i] = value(r, head_dim, bits, dd+i, is_v);
 }
 
 }  // namespace strata::kernels::i4r

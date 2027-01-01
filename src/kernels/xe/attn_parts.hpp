@@ -131,7 +131,7 @@ inline constexpr const char* kFmtNames[6] = {"FP16", "INT8", "Q4_0", "K8V4", "TC
 
 inline int pool_format(const QsaAttnPools& p) {
     if (p.k_i4r != nullptr) return p.v_i4r != nullptr && kv_i4r_bits_ok(p.i4r_bits) ? kFmtI4r : -1;
-    if (p.k_tc != nullptr) return p.v_tc != nullptr && (p.tc_bits == 4 || p.tc_bits == 5) ? kFmtTcq : -1;
+    if (p.k_tc != nullptr) return p.v_tc != nullptr && p.tc_bits == 3 ? kFmtTcq : -1;
     if (p.k_q4 != nullptr) return p.v_q4 != nullptr ? kFmtQ4 : -1;
     if (p.v_q4 != nullptr) return p.k_q != nullptr && p.k_scale != nullptr ? kFmtK8V4 : -1;
     if (p.k_q != nullptr) return p.v_q != nullptr && p.k_scale != nullptr && p.v_scale != nullptr ? kFmtI8 : -1;
@@ -210,9 +210,9 @@ inline h8 tcq_row8(const uint8_t* pool, int bits, int64_t row, int dd) {
 template<int HD>
 inline h8 i4r_row8(const uint8_t* pool, int bits, int64_t row, int dd, bool is_v = false) {
     const uint8_t* r = pool + row * (int64_t) i4r::row_bytes(HD, bits, is_v);
-    if (bits == 5) {
+    if (bits == 3 || bits == 5) {
         float v[8];
-        i4r::values<8>(r, HD, 5, dd, v, is_v);
+        i4r::values<8>(r, HD, bits, dd, v, is_v);
         h8 out;
 #pragma unroll
         for (int e = 0; e < 8; ++e) out[e] = sycl::bit_cast<uint16_t>(sycl::half(v[e]));

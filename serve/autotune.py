@@ -33,7 +33,7 @@ PARALLEL_OFFER = 4            # the slots a machine is offered by the rule
 PARALLEL_SHARE = 0.2          # the slots' sessions may take this share of the VRAM the expert cache would hold
 PARALLEL_HELD = 0.5           # ... and the cache keeps this share of the experts beside them
 CACHE_RESERVE_GB = 5.0        # a card's VRAM beside the expert cache: the runtime, the reserve and the prompt's buffers
-KV_CELL_BYTES = {"i6r": 784, "i4r": 528, "q4_0": 576, "k8v4": 816, "fp16": 2112}   # a token's K/V (13 layers)
+KV_CELL_BYTES = {"turboquant": 472, "fp16": 2112}
 SLOT_STATE_GB = 0.17          # one slot's GDN recurrence and its own caches
 MODEL_MARGIN_GB = 1.5         # a model's buffers, its libraries and the driver's reserve, beside its weights and K/V
 REPLICA_CACHE_GB = 2.0        # the expert cache a replica wants on its card too, however large the card is
@@ -118,7 +118,7 @@ def dynamic_kv_bytes(kv_layout: dict | None, ctx: int, kv: str, streaming: bool,
     total_cells = max(0, int(ctx))
     resident_cells = min(total_cells, 32768) if streaming else total_cells
     per_fmt = layout.get("cell_bytes")
-    kv_key = str(kv or "i6r").strip().lower()
+    kv_key = str(kv or "turboquant").strip().lower()
     if isinstance(per_fmt, dict) and kv_key in per_fmt and _int_bytes(per_fmt[kv_key]) is not None:
         cell_b = int(per_fmt[kv_key])
     else:
@@ -205,7 +205,7 @@ class Machine:
     model: float = 0.0        # the model's files
     experts: float = 0.0      # of them, the part the expert cache holds (a dense model: 0)
     ctx: int = 4096
-    kv: str = "i6r"
+    kv: str = "turboquant"
     streaming: bool = False   # --kv-resident: a slot's K/V stays in RAM
     cards: tuple = ("",)
     slots_ok: bool = True     # the engine runs the batch slots with this model
@@ -335,7 +335,7 @@ def read(cfg: dict) -> Machine:
                    ctx=((32768 if min(vram, default=0.0) < 15 else 131072 if min(vram, default=0.0) < 28 else 262144)
                         if str(_arg(args, "--max-context", 4096)).strip().lower() == "auto"
                         else int(_arg(args, "--max-context", 4096))),
-                   kv=str(_arg(args, "--kv", "i6r")),
+                   kv=str(_arg(args, "--kv", "turboquant")),
                    streaming="--kv-resident" in args, cards=cards, slots_ok=slots_ok, why=why,
                    size_schema=(2 if s2 is not None else 0),
                    gpu_dense_bytes=(int(s2["gpu_dense_bytes"]) if s2 is not None else 0),

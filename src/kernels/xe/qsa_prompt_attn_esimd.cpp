@@ -289,17 +289,62 @@ template <int BITS>
 // int8 codes q = 2 * c + 1 (exact in [-15..15] / [-63..63]; pair with row scale 0.5 * f16_scale).
 template <int BITS>
 [[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<int8_t, 64> unpack_i4r_64(const uint8_t* rp, int chunk4_start) {
+    // Xe2 DPAS: expand the three bit planes directly into registers. The
+    // four Lloyd-Max magnitudes are rounded once on a common 56.7 scale.
+    if constexpr (BITS == 3) {
+        const auto* r = rp + chunk4_start * 2;
+        simd<uint8_t, 8> lo = block_load<uint8_t, 8>(r);
+        simd<uint8_t, 8> hi = block_load<uint8_t, 8>(r + 32);
+        simd<uint8_t, 8> sign = block_load<uint8_t, 8>(r + 64);
+        simd<int8_t, 64> out;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            simd<int16_t, 8> a = (lo >> j) & 1;
+            simd<int16_t, 8> b = (hi >> j) & 1;
+            simd<int16_t, 8> neg = (sign >> j) & 1;
+            out.template select<8, 8>(j) = simd<int8_t, 8>((14 + 29*a + 62*b + 17*a*b) * (1 - 2*neg));
+        }
+        return out;
+    } else {
     static_assert(BITS == 4 || BITS == 6);
     const int d0 = chunk4_start * 16;
     simd<uint8_t, 32> lb = block_load<uint8_t, 32>(rp + d0 / 2);
     simd<uint8_t, 16> hb = 0;
     if constexpr (BITS == 6) hb = block_load<uint8_t, 16>(rp + 128 + d0 / 4);
     return unpack_i4r_64_buf<BITS>(lb, hb);
+    }
 }
 
 // Load and unpack an entire 256-dim i4r/i6r row with wide block loads (128 B + optional 64 B) into 64 packed int32s.
 template <int BITS>
 [[maybe_unused]] SYCL_ESIMD_FUNCTION inline simd<int, 64> unpack_i4r_256(const uint8_t* rp) {
+    if constexpr (BITS == 3) {
+        const float rms = *reinterpret_cast<const float*>(rp + 96);
+        const float gain = *reinterpret_cast<const float*>(rp + 132);
+        const float factor = rms > 0 ? gain * 40.f / rms : 0.f;
+        simd<uint8_t, 32> signs = block_load<uint8_t, 32>(rp + 100);
+        // Decode all 32 signed Walsh blocks together. Xe's cbit computes
+        // the inverse projection without constructing a dense float row.
+        simd<uint8_t, 32> lo = block_load<uint8_t, 32>(rp);
+        simd<uint8_t, 32> hi = block_load<uint8_t, 32>(rp + 32);
+        simd<uint8_t, 32> neg = block_load<uint8_t, 32>(rp + 64);
+        simd<int8_t, 256> codes;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned mask = ((i & 1) ? 0xaa : 0) ^ ((i & 2) ? 0xcc : 0) ^ ((i & 4) ? 0xf0 : 0);
+            simd<unsigned, 32> v = simd<unsigned, 32>(signs) ^ mask;
+            simd<int, 32> dots = simd<int, 32>(cbit(v)) * 2 - 8;
+            simd<float, 32> base = 0.245094f;
+            base.merge(0.756005f, (lo & (1u << i)) != 0);
+            base.merge(1.343909f, (hi & (1u << i)) != 0);
+            base.merge(2.151946f, ((lo & hi) & (1u << i)) != 0);
+            base.merge(-base, (neg & (1u << i)) != 0);
+            simd<float, 32> z = base * 40.f + simd<float, 32>(dots) * (((0xb2u >> i) & 1u) ? -factor : factor);
+            codes.template select<32, 8>(i) = simd<int8_t, 32>(rnde<float>(max(simd<float, 32>(-127.f), min(simd<float, 32>(127.f), z))));
+        }
+        simd<int, 64> packed = codes.template bit_cast_view<int>();
+        return packed;
+    } else {
     static_assert(BITS == 4 || BITS == 6);
     simd<uint8_t, 128> lb_all = block_load<uint8_t, 128>(rp);
     simd<uint8_t, 64> hb_all = 0;
@@ -314,6 +359,7 @@ template <int BITS>
         out.template select<16, 1>(16 * g) = q64.template bit_cast_view<int>();
     }
     return out;
+    }
 }
 
 // Q.K for one tile of 8 cells from i4r/i6r pools: single row scale across all 256 dims lets all 8 K steps accumulate
@@ -321,7 +367,7 @@ template <int BITS>
 template <int I4R_BITS, int QL>
 [[maybe_unused]] SYCL_ESIMD_FUNCTION inline void qk_tile_i4r(const Args& a, const simd<int, 8>& rows, int pos0, int n,
                                                              const simd<float, 16>& cscale, uint32_t s_dst) {
-    constexpr int RB = HD * I4R_BITS / 8 + 4;
+    constexpr int RB = I4R_BITS == 3 ? 136 : HD * I4R_BITS / 8 + 4;
     constexpr int SC_OFF = HD * I4R_BITS / 8;
     simd<int, 512> kall;
     float ksf[8];
@@ -329,7 +375,7 @@ template <int I4R_BITS, int QL>
     for (int j = 0; j < 8; ++j) {
         const uint8_t* rp = a.ki4 + (size_t) rows[j] * (size_t) RB;
         const uint16_t sb = *reinterpret_cast<const uint16_t*>(rp + SC_OFF);
-        ksf[j] = 0.5f * (float) sycl::bit_cast<sycl::half>(sb);
+        ksf[j] = I4R_BITS == 3 ? *reinterpret_cast<const float*>(rp + SC_OFF) / 40.f : 0.5f * (float) sycl::bit_cast<sycl::half>(sb);
         kall.template select<64, 1>(64 * j) = unpack_i4r_256<I4R_BITS>(rp);
     }
     simd<int, 128> acc[QL];
@@ -900,7 +946,8 @@ struct EsimdAttn {
                     simd<uint32_t, 32> vd = gather<uint32_t, 32>(reinterpret_cast<const uint32_t*>(a.vi4), vo);
                     simd<uint16_t, 32> v16 = (vd & 0xffffu);
                     simd<sycl::half, 32> vh = v16.template bit_cast_view<sycl::half>();
-                    vf = simd<float, 32>(vh) * 0.5f;
+                    if constexpr (I4R_BITS == 3) vf = vd.template bit_cast_view<float>().read() / 56.7f;
+                    else vf = simd<float, 32>(vh) * 0.5f;
                 } else {
                     simd<uint32_t, 32> vo = simd<uint32_t, 32>(rowsV) * 8u + (uint32_t) ((t >> 1) * 4);
                     simd<uint32_t, 32> vd = gather<uint32_t, 32>(reinterpret_cast<const uint32_t*>(a.vs), vo);
@@ -1079,7 +1126,7 @@ struct EsimdUnionAttn {
                 for (int jj = 0; jj < 8; ++jj)
                     if (ok[jj]) mki[jj] = mb[cb + jj];
                 slm_block_store<int, 8>(M_OFF + (uint32_t) (8 * tid) * 4u, mki);
-                constexpr int RB = HD * I4R_BITS / 8 + 4, SC_OFF = HD * I4R_BITS / 8;
+                constexpr int RB = I4R_BITS == 3 ? 136 : HD * I4R_BITS / 8 + 4, SC_OFF = HD * I4R_BITS / 8;
                 simd<int, 512> kall;
                 simd<float, 8> ksf;
 #pragma unroll
@@ -1492,14 +1539,14 @@ struct EsimdGqaUnionAttn {
                         sacc.template select<16, 1>(16 * jj) = row;
                     }
                 } else if constexpr (I4R_BITS > 0) {
-                    constexpr int RB = HD * I4R_BITS / 8 + 4, SC_OFF = HD * I4R_BITS / 8;
+                    constexpr int RB = I4R_BITS == 3 ? 136 : HD * I4R_BITS / 8 + 4, SC_OFF = HD * I4R_BITS / 8;
                     simd<int, 512> kall;
                     simd<float, 8> ksf;
 #pragma unroll
                     for (int jj = 0; jj < 8; ++jj) {
                         const uint8_t* rp = a.ki4 + (size_t) r8[jj] * (size_t) RB;
                         const uint16_t sb = *reinterpret_cast<const uint16_t*>(rp + SC_OFF);
-                        ksf[jj] = 0.5f * (float) sycl::bit_cast<sycl::half>(sb);
+                        ksf[jj] = I4R_BITS == 3 ? *reinterpret_cast<const float*>(rp + SC_OFF) / 40.f : 0.5f * (float) sycl::bit_cast<sycl::half>(sb);
                         kall.template select<64, 1>(64 * jj) = unpack_i4r_256<I4R_BITS>(rp);
                     }
                     constexpr int QL_ARR = QL < 2 ? 2 : QL;
@@ -1838,7 +1885,8 @@ struct EsimdGqaUnionAttn {
                     simd<uint32_t, 32> vd = gather<uint32_t, 32>(reinterpret_cast<const uint32_t*>(a.vi4), vo);
                     simd<uint16_t, 32> v16 = (vd & 0xffffu);
                     simd<sycl::half, 32> vh = v16.template bit_cast_view<sycl::half>();
-                    vf = simd<float, 32>(vh) * 0.5f;
+                    if constexpr (I4R_BITS == 3) vf = vd.template bit_cast_view<float>().read() / 56.7f;
+                    else vf = simd<float, 32>(vh) * 0.5f;
                 } else {
                     simd<uint32_t, 32> vo = simd<uint32_t, 32>(rowsV) * 8u + (uint32_t) ((t >> 1) * 4);
                     simd<uint32_t, 32> vd = gather<uint32_t, 32>(reinterpret_cast<const uint32_t*>(a.vs), vo);
@@ -2314,7 +2362,7 @@ struct EsimdAttnXe1 {
 
             simd<float, 64> sacc0 = 0.0f, sacc1 = 0.0f;
             if constexpr (I4R_BITS > 0) {
-                constexpr int RB = HD * I4R_BITS / 8 + 4, SC_OFF = HD * I4R_BITS / 8;
+                constexpr int RB = I4R_BITS == 3 ? 136 : HD * I4R_BITS / 8 + 4, SC_OFF = HD * I4R_BITS / 8;
                 simd<int, 64> acc0[QL], acc1[QL];
 #pragma unroll
                 for (int lv = 0; lv < QL; ++lv) { acc0[lv] = 0; acc1[lv] = 0; }
@@ -2718,7 +2766,7 @@ struct EsimdGqaUnionAttnXe1 {
 
             simd<float, 64> sacc0 = 0.0f, sacc1 = 0.0f;
             if constexpr (I4R_BITS > 0) {
-                constexpr int RB = HD * I4R_BITS / 8 + 4, SC_OFF = HD * I4R_BITS / 8;
+                constexpr int RB = I4R_BITS == 3 ? 136 : HD * I4R_BITS / 8 + 4, SC_OFF = HD * I4R_BITS / 8;
                 simd<int, 64> acc0[QL], acc1[QL];
 #pragma unroll
                 for (int lv = 0; lv < QL; ++lv) { acc0[lv] = 0; acc1[lv] = 0; }
@@ -6599,7 +6647,7 @@ bool prompt_attn_esimd(sycl::queue& q, const float* qv, const QsaAttnPools& pool
     }();
     if (n_q <= 0 || page_size <= 0 || (page_size & (page_size - 1)) != 0) return false;
     const int i4r_bits = pools.k_i4r != nullptr ? pools.i4r_bits : 0;
-    if (i4r_bits != 0 && (pools.v_i4r == nullptr || (i4r_bits != 4 && i4r_bits != 6))) return false;
+    if (i4r_bits != 0 && (pools.v_i4r == nullptr || (i4r_bits != 3 && i4r_bits != 4 && i4r_bits != 6))) return false;
     const sycl::device dev = q.get_device();
     const bool use_xe1 = !int8_dpas16(dev) && int8_dpas8(dev);
     if (use_xe1) {
@@ -6611,7 +6659,16 @@ bool prompt_attn_esimd(sycl::queue& q, const float* qv, const QsaAttnPools& pool
     const Args a{qv, pools.k_q, pools.k_scale, pools.v_q, pools.v_scale, pools.k_i4r, pools.v_i4r, pools.page_table,
                  ids, steps, attn, (int) n_kv, (int) cap, sh, (int) (page_size - 1),
                  1.4426950408889634f / std::sqrt((float) HD), 0, nullptr, nullptr, 0};
+    if (i4r_bits == 3 && !int8_dpas16(dev)) return false;
     auto go = [&](const Args& b, int64_t nb) {
+        if (i4r_bits == 3) {
+            static const bool reported = [] {
+                std::fprintf(stderr, "xestrata: TurboQuant-MSE prefill: Xe2 ESIMD DPAS16 G12\n");
+                return true;
+            }();
+            (void) reported;
+            return launch<3, 3, 3>(q, b, nb);
+        }
         if (use_xe1) {
             if (i4r_bits == 6)
                 return lv == 2 ? launch_xe1<2, 2, 6>(q, b, nb) : lv == 32 ? launch_xe1<3, 2, 6>(q, b, nb)
@@ -6719,7 +6776,7 @@ bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnP
     }();
     const int i4r_bits = pools.k_i4r != nullptr ? pools.i4r_bits : 0;
     if (i4r_bits != 0) {
-        if (pools.v_i4r == nullptr || (i4r_bits != 4 && i4r_bits != 6)) return false;
+        if (pools.v_i4r == nullptr || (i4r_bits != 3 && i4r_bits != 4 && i4r_bits != 6)) return false;
     } else if (pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr ||
                pools.v_q4 != nullptr) {
         return false;
@@ -6729,6 +6786,7 @@ bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnP
     const int eff_planes =
         qsa_planes_env > 0 ? qsa_planes_env : ((gqa_ql == 3 || gqa_pl == 3) ? 3 : ((i4r_bits > 0 || pools.kv_1plane) ? 1 : 2));
     const bool fast_1p = (!use_xe1 && eff_planes == 1);
+    if (i4r_bits == 3 && !fast_1p) return false;
     const bool fast_2p = (!fast_1p && (eff_planes == 2 || (use_xe1 && eff_planes == 1)) && gqa_ql == 2 && gqa_pl == 2);
     const bool use_s4_pool = pools.kv_s4;
     if (use_s4_pool && (use_xe1 || i4r_bits != 0 || !fast_1p || !s4_dpas16(q))) return false;
@@ -6818,6 +6876,14 @@ bool prompt_attn_esimd_gqa_union(sycl::queue& q, const float* qv, const QsaAttnP
                     else e = launch_gqa_union<1, 1, 14, GH, QG, 0>(q, a, ng);
                 } else if (epi_mode == 2) e = launch_gqa_union<1, 1, 0, GH, QG, 2>(q, a, ng);
                 else if (epi_mode == 1) e = launch_gqa_union<1, 1, 0, GH, QG, 1>(q, a, ng);
+                else if (i4r_bits == 3) {
+                    static const bool reported = [] {
+                        std::fprintf(stderr, "xestrata: TurboQuant-MSE prefill: Xe2 ESIMD DPAS16, register unpack\n");
+                        return true;
+                    }();
+                    (void) reported;
+                    e = launch_gqa_union<1, 1, 3, GH, QG, 0>(q, a, ng);
+                }
                 else e = i4r_bits == 6 ? launch_gqa_union<1, 1, 6, GH, QG, 0>(q, a, ng)
                        : i4r_bits == 4 ? launch_gqa_union<1, 1, 4, GH, QG, 0>(q, a, ng)
                                        : launch_gqa_union<1, 1, 0, GH, QG, 0>(q, a, ng);

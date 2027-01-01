@@ -39,8 +39,22 @@ Keep at least 85 GB free on an NVMe filesystem for the model and setup artifacts
 to select that filesystem. Setup downloads the pinned weights on first run, writes the user configuration,
 and starts the API on port 8095. Subsequent runs use `xestrata`.
 
-The profile selects a 26/22 layer split, 512K context with YaRN ×2 and I6R, direct PLE reads, split DFlash2,
+The profile selects a 26/22 layer split, 512K context with YaRN ×2 and TurboQuant, direct PLE reads, split DFlash2,
 and the packed XVE head. It serves one request at a time. An explicit GPU or tuning choice uses regular setup.
+
+### KV layout and CPU scheduling
+
+Qwen stores each rotated 256-element row as three bit planes and an FP32 RMS (100 bytes).
+Keys also carry 32 bytes of residual signs and an FP32 gain. The projection uses 32 signed
+eight-element Walsh transforms per head, with one least-squares gain per key. This structured
+variant differs from a dense Gaussian QJL projection. A K/V pair takes 236 bytes per head.
+The Xe2 G12 prefill kernel applies the correction in registers before DPAS. Decode reads the
+same signs and gain directly. Rebuild existing prompt caches after changing the row layout.
+
+The B50 profile gives the expert pool seven workers plus the host. Auxiliary workers use the
+other available CPUs. During long layer-major reads, CPU threads stage expert blocks while
+the GPU executes attention and batched expert products. The CPU expert share is used in
+the chunk-major path. The number of active threads varies between these phases.
 
 ## Experimental two-stage DFlash2
 

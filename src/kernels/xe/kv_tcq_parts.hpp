@@ -7,9 +7,8 @@
 // kvq_attn.cuh (TbLaneDec), rewritten for SYCL.
 #pragma once
 
+#include "turboquant.hpp"
 #include "strata/kernels/kv_tcq.hpp"
-#include "strata/kernels/kv_tcq_tables.hpp"
-#include "strata/kernels/trellis.hpp"
 
 #include <sycl/sycl.hpp>
 
@@ -29,46 +28,19 @@ inline float sign_of(int d) {
 }
 
 // State st's value in 1/256 of the row's scale
-inline int code_of(int bits, int st) { return bits == 4 ? kCode4[st] : kCode5[st]; }
-
 inline int row_bytes(int head_dim, int bits) { return head_dim * bits / 8 + 4; }
 
-// The row's scale: a code over 256 times it is the value
-inline float row_scale(const uint8_t* r, int head_dim, int bits) {
-    return *reinterpret_cast<const float*>(r + head_dim * bits / 8);
+inline float value(const uint8_t* r, int, int, int d, const float* = nullptr) {
+    const auto& row = *reinterpret_cast<const tq3::Row*>(r);
+    return row.rms * tq3::centroid(tq3::code(row, d));
 }
 
-// 64 bits of a row's code from bit `at` on, the first the most significant: the shared trellis window
-// (kernels/trellis.hpp, Order::Msb).  The words read stay inside the row: the code's last word is followed by the scale's.
-inline uint64_t bits64(const uint32_t* w, int at) { return trellis::window_msb(w, at); }
-
-// A code's value over 256 from the codebook in local memory (tab, code_of(bits, i) / 256), else from the constant one
-inline float code_val(int bits, int st, const float* tab) {
-    return tab != nullptr ? tab[st] : (float) code_of(bits, st) * (1.0f / 256.0f);
-}
-
-// Value d of a row (r: its first byte): the shared trellis state (kernels/trellis.hpp, Order::Msb)
-inline float value(const uint8_t* r, int head_dim, int bits, int d, const float* tab = nullptr) {
-    const uint32_t* w = reinterpret_cast<const uint32_t*>(r);
-    const int end = bits * (d + 1), first = bits * (d & ~(kTcqChain - 1));
-    const int st = (int) trellis::state_msb(w, end, first);
-    return code_val(bits, st, tab) * row_scale(r, head_dim, bits);
-}
-
-// Values dd .. dd + N - 1 of a row (dd a multiple of N, N of 4 or 8, inside one chain): one 64-bit window of code
-// holds them and the bits before the first (none at a chain's start)
 template<int N>
-inline void values(const uint8_t* r, int head_dim, int bits, int dd, float* out, const float* tab = nullptr) {
-    static_assert(N == 4 || N == 8, "a 64-bit window holds 8 values of 5 bits and the 3 before");
-    const uint32_t* w = reinterpret_cast<const uint32_t*>(r);
-    const float sc = row_scale(r, head_dim, bits);
-    const int pre = (dd & (kTcqChain - 1)) == 0 ? 0 : 8 - bits;
-    const uint64_t z = bits64(w, bits * dd - pre);
+inline void values(const uint8_t* r, int, int, int dd, float* out, const float* = nullptr) {
+    static_assert(N == 4 || N == 8);
+    const auto& row = *reinterpret_cast<const tq3::Row*>(r);
 #pragma unroll
-    for (int e = 0; e < N; ++e) {
-        const int end = pre + bits * (e + 1);
-        out[e] = code_val(bits, (int) (z >> (64 - end)) & 0xFF, tab) * sc;
-    }
+    for (int i = 0; i < N; ++i) out[i] = row.rms * tq3::centroid(tq3::code(row, dd + i));
 }
 
 // The ring of deferred coding (kv_tcq_ring_bytes): a plane's row (cell mod kTcqRing, KV head) is plane * kTcqRing *

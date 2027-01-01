@@ -3015,7 +3015,7 @@ uint64_t kv_row_bytes_for(const ModelSpec& s, bool i8, int q4, int tcq, int i4r 
 uint64_t plan_kv_row_bytes(const ModelSpec& s, const PlainOptions& opt) {
     if (!opt.kv_auto || opt.kv_int8 || opt.kv_q4 != 0 || opt.kv_tcq != 0 || opt.kv_i4r != 0)
         return kv_row_bytes_for(s, opt.kv_int8, opt.kv_q4, opt.kv_tcq, opt.kv_i4r);
-    if (opt.kv_prefer_rot && kv_rot_supported(s)) return kv_row_bytes_for(s, false, 0, 0, 6);
+    if (s.key_length == 256 && kv_rot_supported(s)) return kv_row_bytes_for(s, false, 0, 3, 0);
     return kv_row_bytes_for(s, false, 0, 0, 0);
 }
 
@@ -3123,44 +3123,12 @@ uint64_t stage_fixed_non_kv_bytes(const ModelSpec& s, const PlainOptions& opt, c
 // explicit --kv is untouched.
 template <typename Fits, typename KvRow>
 void PlainModel::auto_kv_format(Fits fits, KvRow kv_row, int64_t nl) {
-    if (!(opt_.kv_auto && opt_.kv_i4r == 0 && opt_.kv_tcq == 0 && opt_.kv_q4 == 0 && !opt_.kv_int8)) return;
-    const ModelSpec& s = spec_;
-    const int hd = (int) s.key_length;
-    // i6r is the default K/V where the model takes the rotated midrise codes (kv_i4r.hpp): head_dim 128 or 256, no
-    // sliding-window ring, and not an architecture with its own cache (MLA's latent, ERNIE-5.5's fp8, Inkling-2-Mini /
-    // PLaMo 3's window, NemotronH's hybrid).  Anything else keeps the FP16 / int8 / trellis pick below.  The row bytes
-    // are computed here (not through kv_row, whose MoE form has no i4r term) so both the dense and MoE fits agree.
-    const bool rot_ok = kv_rot_supported(s);
-    if (opt_.kv_prefer_rot && rot_ok) {
-        // tight VRAM prefers the smaller i4r to keep expert headroom; otherwise i6r (the default) first
-        const int order[2] = {tight_vram_ ? 4 : 6, tight_vram_ ? 6 : 4};
-        for (int bits : order) {
-            if (fits(k::kv_i4r_plane_bytes_per_head(hd, bits, false) +
-                         k::kv_i4r_plane_bytes_per_head(hd, bits, true), nullptr) == nl) {
-                opt_.kv_i4r = bits;
-                std::fprintf(stderr, "xestrata plain: the K/V cache in i%dr (rotated %d-bit; --kv fp16 keeps 16-bit%s)\n",
-                             bits, bits, bits == 4 ? ", tight VRAM" : "");
-                return;
-            }
-        }
-        // neither rotated form holds every block: fall through to the int8 / trellis pick (and the caller's streaming)
-    }
-    const int64_t f16 = fits(kv_row(false, 0, 0), nullptr);
-    if (f16 >= nl) return;   // FP16 holds every block: keep it
-    // (a streamed cache takes no trellis code: it has no host copy)
-    const bool tc_ok = s.key_length == 256 && s.arch != ModelArch::Plamo3 && kv_stream_slots_ == 0;
-    struct Pick { bool i8; int tcq; const char* name; };
-    const Pick picks[] = {{true, 0, "int8"}, {false, 5, "tcq5"}, {false, 4, "tcq4"}};
-    const Pick* take = &picks[0];
-    for (const Pick& p : picks) {
-        if (p.tcq != 0 && !tc_ok) continue;
-        take = &p;
-        if (fits(kv_row(p.i8, 0, p.tcq), nullptr) == nl) break;
-    }
-    opt_.kv_int8 = take->i8;
-    opt_.kv_tcq = take->tcq;
-    std::fprintf(stderr, "xestrata plain: the K/V cache in %s (with FP16's, the GPU would hold %lld of the %lld "
-                         "blocks; --kv fp16 keeps it)\n", take->name, (long long) f16, (long long) nl);
+    (void) fits;
+    (void) kv_row;
+    (void) nl;
+    if (!opt_.kv_auto) return;
+    opt_.kv_tcq = spec_.key_length == 256 && kv_rot_supported(spec_) && !opt_.cpu && !opt_.encoder ? 3 : 0;
+    opt_.kv_auto = false;
 }
 
 // The points from the GPUs' memory and links.  Each GPU's share of the MoE layers is in proportion to the memory it has
@@ -3388,7 +3356,7 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
             if (mtp) mtp_kv_cells = static_cast<uint64_t>(ring * nkv);
             if (opt_.kv_tcq != 0) {
                 opt_.kv_tcq = 0;
-                opt_.kv_int8 = fits_stages(kv_row(false, 0, 0), nullptr) < nl;
+                opt_.kv_int8 = false;
                 std::fprintf(stderr, "xestrata plain: the K/V cache in %s for KV streaming\n",
                              opt_.kv_int8 ? "int8" : "fp16");
             }
@@ -3460,7 +3428,7 @@ bool PlainModel::auto_gpu_layers(std::string& err) {
         if (mtp) mtp_kv_cells = (uint64_t) ring * (uint64_t) nkv;
         if (opt_.kv_tcq != 0) {
             opt_.kv_tcq = 0;
-            opt_.kv_int8 = fits(kv_row(false, 0, 0), nullptr) < nl;
+            opt_.kv_int8 = false;
             std::fprintf(stderr, "xestrata plain: the K/V cache in %s for KV streaming\n", opt_.kv_int8 ? "int8" : "fp16");
         }
         total = 0;
@@ -4646,8 +4614,15 @@ bool PlainModel::load_qwen(std::string& err) {
     }
 
     if (nkv_ == 0) { err = "plain model: the model has no attention block"; return false; }
+    if (s.key_length == 256 && kv_rot_supported(s) && !opt_.encoder && !opt_.cpu &&
+        opt_.kv_resident <= 0 && opt_.kv_vram == 0 &&
+        opt_.kv_auto && opt_.kv_prefer_rot && !opt_.kv_int8 && !opt_.kv_q4 && !opt_.kv_i4r && !opt_.kv_tcq) {
+        opt_.kv_tcq = 3;
+        opt_.kv_auto = false;
+        std::fprintf(stderr, "xestrata plain: TurboQuant-MSE 3-bit KV (100 bytes per head per plane)\n");
+    }
     if ((opt_.kv_q4 != 0 || opt_.kv_tcq != 0) && s.key_length != 256) {
-        err = "plain model: --kv q4_0, k8v4, tcq4 and tcq5 rotate heads of 256 (kv_q4.hpp, kv_tcq.hpp); this model's "
+        err = "plain model: --kv q4_0, k8v4, turboquant, tcq4 and tcq5 rotate heads of 256 (kv_q4.hpp, kv_tcq.hpp); this model's "
               "are " + std::to_string((long long) s.key_length) + " wide";
         return false;
     }
@@ -5461,8 +5436,8 @@ bool PlainModel::load_qwen(std::string& err) {
                     }
                     if (explicit_stream || (!tcq_fits_res && opt_.kv_resident < 0 && opt_.max_cells >= 65536)) {
                         opt_.kv_tcq = 0;
-                        opt_.kv_int8 = true;
-                        std::fprintf(stderr, "xestrata plain: the K/V cache in int8 for KV streaming\n");
+                        opt_.kv_int8 = false;
+                        std::fprintf(stderr, "xestrata plain: the K/V cache in fp16 for KV streaming\n");
                     }
                 }
             }
@@ -5527,7 +5502,7 @@ bool PlainModel::load_qwen(std::string& err) {
         v_i4r_.assign((size_t) n_attn, nullptr);
         k_sink_.assign((size_t) n_attn, nullptr);
         v_sink_.assign((size_t) n_attn, nullptr);
-        tcq_defer_ = strata::env_auto("KV_TCQ_DEFER") != 0;
+        tcq_defer_ = opt_.kv_tcq != 3 && strata::env_auto("KV_TCQ_DEFER") != 0;
         // 3-tier elastic K/V growth:
         //   Tier 1 (2 MiB VMM): VMM K/V + VMM-segmented ExpertCache (or free-VRAM reserve on dense)
         //   Tier 2 (64 KiB VMM, e.g. Arc Pro B70): VMM K/V + 384 MiB USM-piece ExpertCache (zero prefill slowdown)
@@ -8133,7 +8108,7 @@ bool PlainModel::resolve_kv_resident(std::string& err) {
     }
     if (opt_.kv_tcq != 0) {   // the trellis-coded pools have no host copy (kv_q8.hpp)
         if ((opt_.kv_resident > 0 || kv_vram > 0) && first())
-            std::fprintf(stderr, "xestrata plain: %s is off: the trellis-coded K/V (tcq4/tcq5) has no host copy\n",
+            std::fprintf(stderr, "xestrata plain: %s is off: this rotated KV format has no host copy\n",
                          kv_vram > 0 ? "--kv-vram" : "--kv-resident");
         opt_.kv_resident = 0;
         opt_.kv_vram = 0;
