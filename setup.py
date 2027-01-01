@@ -5777,6 +5777,10 @@ def check_gpus(sel, found, what="") -> None:
 DUAL_B50_ENV = {
     "XESTRATA_SPLIT_PREFILL_CPU": "1",
     "XESTRATA_IO_THREADS": "32",
+    # Leave room for the file-backed experts and 6 GiB for other allocations.
+    # The engine still checks available RAM before mapping the resident tier.
+    "XESTRATA_RAM_HEADROOM_MIB": "6144",
+    "SYCL_CACHE_PERSISTENT": "1",
     "XESTRATA_SPLIT_DFLASH2": "1",
     "XESTRATA_XVE_Q5_HEAD": "1",
     "XESTRATA_MMVQ_SLM": "0",
