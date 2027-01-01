@@ -5792,7 +5792,7 @@ def dual_b50_defaults(a, found) -> bool:
     if WIN or envvars.get("LAYER_SPLIT") == "off" or ram_gb() < 36 or (os.cpu_count() or 0) < 8:
         return False
     if (a.family not in (None, "qwen") or a.model not in (None, "IQ3_XXS")
-            or a.vision not in (None, "no", "none") or a.low_ram != "auto"
+            or a.vision not in (None, "no", "none") or a.loop not in (None, "off") or a.low_ram != "auto"
             or any(getattr(a, key, None) is not None for key in (
                 "gpu", "gpus", "context", "kv", "drafting", "ple_io", "layer_split", "tp", "pipeline_windows",
                 "orchestration", "parallel", "resident_budget_gib", "vram_reserve_mib", "rope_scaling", "rope_scale",
@@ -5807,7 +5807,7 @@ def dual_b50_defaults(a, found) -> bool:
     a.family, a.model = "qwen", "IQ3_XXS"
     a.context, a.kv = 524288, "i6r"
     a.rope_scaling, a.rope_scale = "yarn", 2.0
-    a.low_ram, a.vision = "mmap", "none"
+    a.low_ram, a.vision, a.loop = "mmap", "none", "off"
     a.ple_io, a.drafting = "direct", "dflash2"
     a.refusal_removal = a.refusal_removal or "off"
     a.vram_reserve_mib, a.parallel = 1280, 1
