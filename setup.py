@@ -5809,6 +5809,7 @@ def dual_b50_defaults(a, found) -> bool:
     a.rope_scaling, a.rope_scale = "yarn", 2.0
     a.low_ram, a.vision = "mmap", "none"
     a.ple_io, a.drafting = "direct", "dflash2"
+    a.refusal_removal = a.refusal_removal or "off"
     a.vram_reserve_mib, a.parallel = 1280, 1
     ok("Dual Arc Pro B50 profile: Qwen3.8-Flash-Next IQ3_XXS, 512K, split DFlash2")
     return True
