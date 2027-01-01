@@ -1344,6 +1344,10 @@ class StrataEngine:
                  *, fds: tuple[int, ...] = ()):
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
         self.spawn_kw = {"fds": tuple(fds)} if fds else {}           # descriptors the engine inherits (split's arena)
+        # Automatic Flex-WSS retries need conversation snapshots, unavailable with split DFlash2.
+        self.split_dflash = "--split-device" in args and any(
+            k == "--draft" and v in ("dflash2", "dfly2", "df2", "auto") for k, v in zip(args, args[1:])
+        )
         self.session_save_reclaim = '--session-save-reclaim' in args
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
@@ -6229,13 +6233,10 @@ def slot_save_dir(value, base: str | None = None) -> str:
 
 
 def _supports_flex_wss(eng: Any) -> bool:
-    """True when `eng` (direct `StrataEngine` or `ElasticPoolEngine` wrapping one) executes on a real C++ GPU engine."""
-    if isinstance(eng, StrataEngine):
-        return True
+    """Only enable automatic Flex-WSS on engines that can snapshot both branches."""
     if getattr(eng, "is_elastic_pool", False):
-        prim = getattr(getattr(eng, "primary", None), "engine", None)
-        return isinstance(prim, StrataEngine)
-    return False
+        eng = getattr(getattr(eng, "primary", None), "engine", None)
+    return isinstance(eng, StrataEngine) and not getattr(eng, "split_dflash", False)
 
 
 def _merge_flex_wss_defaults(
